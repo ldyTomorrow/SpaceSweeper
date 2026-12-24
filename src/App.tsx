@@ -9,11 +9,13 @@ import { Sidebar } from "./components/Sidebar";
 import type { PageKey } from "./components/Sidebar";
 import { AlertIcon, CloseIcon } from "./components/Icons";
 import { toErrorMessage } from "./lib/format";
+import type { ActiveScan } from "./types";
 
 export default function App() {
   const [activePage, setActivePage] = useState<PageKey>("smart");
   const [fda, setFda] = useState<boolean | null>(null);
   const [shellError, setShellError] = useState<string | null>(null);
+  const [activeScan, setActiveScan] = useState<ActiveScan | null>(null);
 
   const checkFda = useCallback(async () => {
     try {
@@ -26,6 +28,33 @@ export default function App() {
   useEffect(() => {
     void checkFda();
   }, [checkFda]);
+
+  // 全局扫描状态：同一时间后端只允许一个扫描，轮询以便任意页面都能看到并停止它。
+  useEffect(() => {
+    let disposed = false;
+    const poll = async () => {
+      try {
+        const active = await invoke<ActiveScan | null>("active_scan");
+        if (!disposed) setActiveScan(active);
+      } catch {
+        if (!disposed) setActiveScan(null);
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 700);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const stopActiveScan = useCallback(async () => {
+    try {
+      await invoke<boolean>("cancel_all_scans");
+    } catch (error) {
+      setShellError(toErrorMessage(error));
+    }
+  }, []);
 
   const openSettings = useCallback(() => {
     void invoke("open_full_disk_access_settings").catch((error) => {
@@ -63,6 +92,22 @@ export default function App() {
         </header>
 
         <main className="content">
+          {activeScan && (
+            <div className="global-scan-bar" role="status">
+              <span className="spinner" aria-hidden />
+              <span className="global-scan-copy">
+                正在扫描：<strong>{activeScan.label || "磁盘扫描"}</strong>
+              </span>
+              <button
+                type="button"
+                className="btn ghost small"
+                onClick={() => void stopActiveScan()}
+              >
+                停止扫描
+              </button>
+            </div>
+          )}
+
           {shellError && (
             <div className="notice is-error">
               <span className="notice-icon">

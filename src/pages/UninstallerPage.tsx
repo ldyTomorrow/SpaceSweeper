@@ -1,9 +1,11 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AppIconData,
   AppResidual,
   DeleteReport,
   InstalledApp,
+  PermanentTicket,
 } from "../types";
 import { useAppScan } from "../hooks/useAppScan";
 import { DeleteConfirmDialog } from "../components/DeleteConfirmDialog";
@@ -19,11 +21,22 @@ import {
   TrashIcon,
 } from "../components/Icons";
 import {
+  appDisplayName,
+  appSecondaryName,
   displayHomePath,
   formatBytes,
   formatCount,
   toErrorMessage,
 } from "../lib/format";
+import {
+  APP_FILTER_OPTIONS,
+  APP_SORT_OPTIONS,
+  filterAndSortApps,
+  isAppFilterKey,
+  isAppSortKey,
+} from "../lib/app-list";
+import type { AppFilterKey, AppSortKey } from "../lib/app-list";
+import { readStored, writeStored } from "../lib/persist";
 
 interface UninstallerPageProps {
   fda: boolean | null;
@@ -31,11 +44,48 @@ interface UninstallerPageProps {
   onOpenSettings: () => void;
 }
 
+type ConfirmMode = "uninstall" | "residuals";
+
+interface ReportMeta {
+  mode: ConfirmMode;
+  appName: string;
+  appRemoved: boolean;
+  leftovers: AppResidual[];
+}
+
 const NOTES = [
   "应用包会连同勾选的残留一起移入废纸篓，可在废纸篓中恢复。",
   "个人数据残留默认不勾选，必须逐项确认后才会卸载。",
   "系统应用与受保护应用不会提供卸载入口。",
 ];
+
+const SORT_KEY = "spacesweeper.uninstaller.sort";
+const FILTER_KEY = "spacesweeper.uninstaller.filter";
+
+function AppIconView({
+  app,
+  icons,
+  variant,
+}: {
+  app: InstalledApp;
+  icons: Record<string, string>;
+  variant: "row" | "detail";
+}) {
+  const dataUrl = icons[app.path];
+  const className = variant === "detail" ? "app-detail-icon" : "app-icon";
+  if (dataUrl) {
+    return (
+      <span className={`${className} has-image`} aria-hidden>
+        <img src={dataUrl} alt="" draggable={false} />
+      </span>
+    );
+  }
+  return (
+    <span className={className} aria-hidden>
+      <AppsIcon size={variant === "detail" ? 26 : 17} />
+    </span>
+  );
+}
 
 export function UninstallerPage({
   fda,
@@ -56,6 +106,14 @@ export function UninstallerPage({
   } = scan;
 
   const [search, setSearch] = useState("");
+  const [sort, setSort] = useState<AppSortKey>(() =>
+    readStored<AppSortKey>(SORT_KEY, "size", isAppSortKey),
+  );
+  const [filter, setFilter] = useState<AppFilterKey>(() =>
+    readStored<AppFilterKey>(FILTER_KEY, "all", isAppFilterKey),
+  );
+  const [icons, setIcons] = useState<Record<string, string>>({});
+  const loadedIconPaths = useRef<Set<string>>(new Set());
   const [selectedApp, setSelectedApp] = useState<InstalledApp | null>(null);
   const [residuals, setResiduals] = useState<AppResidual[]>([]);
   const [residualsLoading, setResidualsLoading] = useState(false);
@@ -63,27 +121,64 @@ export function UninstallerPage({
   const [selectedResiduals, setSelectedResiduals] = useState<Set<string>>(
     new Set(),
   );
-  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmMode, setConfirmMode] = useState<ConfirmMode | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [report, setReport] = useState<DeleteReport | null>(null);
+  const [reportMeta, setReportMeta] = useState<ReportMeta | null>(null);
   const [error, setError] = useState<string | null>(null);
   const deleteInFlight = useRef(false);
   const residualRequest = useRef(0);
 
   const scanning = status === "scanning";
   const displayError = error ?? scanError;
+  const confirmOpen = confirmMode !== null;
 
-  const filteredApps = useMemo(() => {
-    const keyword = search.trim().toLowerCase();
-    if (!keyword) return apps;
-    return apps.filter(
-      (app) =>
-        app.name.toLowerCase().includes(keyword) ||
-        (app.bundleId ?? "").toLowerCase().includes(keyword) ||
-        app.path.toLowerCase().includes(keyword),
-    );
-  }, [apps, search]);
+  useEffect(() => {
+    writeStored(SORT_KEY, sort);
+  }, [sort]);
 
+  useEffect(() => {
+    writeStored(FILTER_KEY, filter);
+  }, [filter]);
+
+  // 应用列表就绪后批量读取真实图标；读取失败不影响列表，只回退到通用图标。
+  useEffect(() => {
+    if (status !== "done") return;
+    const pending = apps
+      .map((app) => app.path)
+      .filter((path) => !loadedIconPaths.current.has(path));
+    if (pending.length === 0) return;
+    for (const path of pending) loadedIconPaths.current.add(path);
+
+    invoke<AppIconData[]>("load_app_icons", { appPaths: pending })
+      .then((items) => {
+        if (items.length === 0) return;
+        setIcons((previous) => {
+          const next = { ...previous };
+          for (const item of items) next[item.path] = item.dataUrl;
+          return next;
+        });
+      })
+      .catch(() => {
+        for (const path of pending) loadedIconPaths.current.delete(path);
+      });
+  }, [apps, status]);
+
+  const filteredApps = useMemo(
+    () => filterAndSortApps(apps, { search, filter, sort }),
+    [apps, search, filter, sort],
+  );
+  const deletableCount = useMemo(
+    () => apps.filter((app) => app.deletable).length,
+    [apps],
+  );
+  const systemCount = useMemo(
+    () => apps.filter((app) => app.isSystem).length,
+    [apps],
+  );
+  const hasActiveFilters = search.trim() !== "" || filter !== "all";
+
+  const selectedDisplayName = selectedApp ? appDisplayName(selectedApp) : "";
   const selectedResidualItems = useMemo(
     () => residuals.filter((residual) => selectedResiduals.has(residual.path)),
     [residuals, selectedResiduals],
@@ -92,6 +187,44 @@ export function UninstallerPage({
     () => selectedResidualItems.reduce((total, item) => total + item.size, 0),
     [selectedResidualItems],
   );
+  const unselectedResiduals = useMemo(
+    () =>
+      residuals.filter((residual) => !selectedResiduals.has(residual.path)),
+    [residuals, selectedResiduals],
+  );
+  const unselectedResidualBytes = useMemo(
+    () => unselectedResiduals.reduce((total, item) => total + item.size, 0),
+    [unselectedResiduals],
+  );
+
+  const confirmNotes = useMemo(() => {
+    if (!selectedApp) return NOTES;
+    if (confirmMode === "residuals") {
+      return [
+        `将把「${selectedDisplayName}」的 ${formatCount(selectedResidualItems.length)} 项残留（${formatBytes(selectedResidualBytes)}）移入废纸篓，应用本身保留，可在废纸篓中恢复。`,
+        NOTES[1],
+      ];
+    }
+    const notes = [
+      `将卸载「${selectedDisplayName}」及其勾选的 ${formatCount(selectedResidualItems.length)} 项残留（${formatBytes(selectedResidualBytes)}），全部移入废纸篓，可在废纸篓中恢复。`,
+    ];
+    if (unselectedResiduals.length > 0) {
+      notes.push(
+        `另有 ${formatCount(unselectedResiduals.length)} 项未勾选的残留（${formatBytes(unselectedResidualBytes)}）将保留在磁盘。`,
+      );
+    }
+    notes.push(NOTES[1], NOTES[2]);
+    return notes;
+  }, [
+    selectedApp,
+    confirmMode,
+    selectedDisplayName,
+    selectedResidualItems.length,
+    selectedResidualBytes,
+    unselectedResiduals.length,
+    unselectedResidualBytes,
+  ]);
+
   const hasAsk = selectedResidualItems.some(
     (residual) => residual.safetyTier === "ask",
   );
@@ -159,31 +292,74 @@ export function UninstallerPage({
     }
   };
 
+  const clearFilters = () => {
+    setSearch("");
+    setFilter("all");
+  };
+
   const confirmUninstall = async (_options: DeleteConfirmOptions) => {
-    if (!selectedApp || deleteInFlight.current) return;
+    if (!selectedApp || confirmMode === null || deleteInFlight.current) return;
+    if (confirmMode === "residuals" && selectedResidualItems.length === 0) {
+      return;
+    }
     deleteInFlight.current = true;
     setDeleting(true);
 
+    const mode = confirmMode;
+    const appName = selectedDisplayName;
+    const leftoversBefore = unselectedResiduals;
+
     try {
+      const residualPaths = Array.from(selectedResiduals);
+      const ticketPaths = [selectedApp.path, ...residualPaths];
+      const askTicket = hasAsk
+        ? await invoke<PermanentTicket>("prepare_ask_confirmation", {
+            paths: ticketPaths,
+          })
+        : null;
       const result = await invoke<DeleteReport>("uninstall_app", {
         request: {
           appPath: selectedApp.path,
           bundleId: selectedApp.bundleId,
           appName: selectedApp.name,
-          residualPaths: Array.from(selectedResiduals),
+          residualPaths,
           allowAsk: hasAsk,
+          removeApp: mode === "uninstall",
         },
+        confirmToken: askTicket?.token,
       });
 
-      removeApp(selectedApp.path);
-      setSelectedApp(null);
-      setResiduals([]);
-      setSelectedResiduals(new Set());
+      const removed = new Set(result.removed.map((entry) => entry.path));
+      const appRemoved = removed.has(selectedApp.path);
+      if (appRemoved) {
+        removeApp(selectedApp.path);
+        setSelectedApp(null);
+        setResiduals([]);
+        setSelectedResiduals(new Set());
+      } else {
+        // 应用包没有移入废纸篓（如权限不足）：保留选中状态，只移除已成功处理的残留。
+        setResiduals((previous) =>
+          previous.filter((residual) => !removed.has(residual.path)),
+        );
+        setSelectedResiduals((previous) => {
+          const next = new Set(previous);
+          for (const path of removed) next.delete(path);
+          return next;
+        });
+      }
+      setReportMeta({
+        mode,
+        appName,
+        appRemoved,
+        leftovers: appRemoved
+          ? leftoversBefore.filter((residual) => !removed.has(residual.path))
+          : [],
+      });
       setReport(result);
-      setConfirmOpen(false);
+      setConfirmMode(null);
     } catch (uninstallError) {
       setError(toErrorMessage(uninstallError));
-      setConfirmOpen(false);
+      setConfirmMode(null);
     } finally {
       deleteInFlight.current = false;
       setDeleting(false);
@@ -194,6 +370,41 @@ export function UninstallerPage({
     setError(null);
     clearError();
   };
+
+  const reportHeading = (() => {
+    if (!report) return "";
+    if (
+      reportMeta?.mode === "uninstall" &&
+      reportMeta.appRemoved &&
+      report.removed.length > 0
+    ) {
+      return `已卸载「${reportMeta.appName}」并移入废纸篓 ${formatBytes(report.freedBytes)}`;
+    }
+    if (
+      reportMeta?.mode === "residuals" &&
+      report.removed.length > 0
+    ) {
+      return `已清理「${reportMeta.appName}」的残留 ${formatBytes(report.freedBytes)}`;
+    }
+    return report.removed.length > 0
+      ? `已移入废纸篓 ${formatBytes(report.freedBytes)}`
+      : "没有项目被移入废纸篓";
+  })();
+  const leftoverBytes = useMemo(
+    () =>
+      (reportMeta?.leftovers ?? []).reduce(
+        (total, residual) => total + residual.size,
+        0,
+      ),
+    [reportMeta],
+  );
+
+  const filterCount = (key: AppFilterKey) =>
+    key === "deletable"
+      ? deletableCount
+      : key === "system"
+        ? systemCount
+        : apps.length;
 
   return (
     <div className="page">
@@ -254,16 +465,32 @@ export function UninstallerPage({
             <CheckIcon size={20} />
           </span>
           <div className="notice-copy">
-            <strong>
-              {report.removed.length > 0
-                ? `已移入废纸篓 ${formatBytes(report.freedBytes)}`
-                : "没有项目被移入废纸篓"}
-            </strong>
+            <strong>{reportHeading}</strong>
             <p>
               {report.removed.length > 0
                 ? `${formatCount(report.removed.length)} 项已处理，可在废纸篓中恢复；清空废纸篓后释放空间。`
                 : "应用或残留被安全守卫跳过，未发生删除。"}
             </p>
+            {reportMeta && reportMeta.appRemoved &&
+              reportMeta.leftovers.length > 0 && (
+                <>
+                  <p>
+                    另有 {formatCount(reportMeta.leftovers.length)} 项未勾选的残留（
+                    {formatBytes(leftoverBytes)}）仍保留在磁盘。
+                  </p>
+                  <details className="report-details">
+                    <summary>查看保留的残留</summary>
+                    <ul>
+                      {reportMeta.leftovers.map((residual) => (
+                        <li key={residual.id}>
+                          <code>{residual.path}</code>
+                          <span>{formatBytes(residual.size)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                </>
+              )}
             {report.skipped.length > 0 && (
               <details className="report-details">
                 <summary>
@@ -283,7 +510,10 @@ export function UninstallerPage({
           <button
             type="button"
             className="icon-btn"
-            onClick={() => setReport(null)}
+            onClick={() => {
+              setReport(null);
+              setReportMeta(null);
+            }}
             aria-label="关闭卸载结果"
           >
             <CloseIcon />
@@ -346,15 +576,56 @@ export function UninstallerPage({
                   : "扫描后选择应用，查看可清理的残留。"}
             </p>
           </div>
-          <input
-            type="search"
-            className="search-input"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="搜索应用名或 Bundle ID"
-            aria-label="搜索应用"
-          />
         </div>
+
+        {apps.length > 0 && (
+          <div className="list-filters">
+            <input
+              type="search"
+              className="filter-input"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="搜索中文名、英文名或 Bundle ID"
+              aria-label="搜索应用"
+            />
+            <div className="filter-chips" role="group" aria-label="筛选应用">
+              {APP_FILTER_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  className={`filter-chip${
+                    filter === option.value ? " is-active" : ""
+                  }`}
+                  aria-pressed={filter === option.value}
+                  onClick={() => setFilter(option.value)}
+                >
+                  {option.label} {formatCount(filterCount(option.value))}
+                </button>
+              ))}
+            </div>
+            <label className="app-sort">
+              <span>排序</span>
+              <select
+                value={sort}
+                onChange={(event) => {
+                  if (isAppSortKey(event.target.value)) {
+                    setSort(event.target.value);
+                  }
+                }}
+                aria-label="应用排序方式"
+              >
+                {APP_SORT_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <span className="filter-count">
+              {formatCount(filteredApps.length)} / {formatCount(apps.length)}
+            </span>
+          </div>
+        )}
 
         {apps.length > 0 ? (
           <div className="uninstaller-layout">
@@ -369,18 +640,19 @@ export function UninstallerPage({
                   onClick={() => void selectApp(app)}
                   role="listitem"
                 >
-                  <span className="app-icon" aria-hidden>
-                    <AppsIcon size={17} />
-                  </span>
+                  <AppIconView app={app} icons={icons} variant="row" />
                   <span className="app-main">
                     <span className="app-title">
-                      {app.name}
+                      {appDisplayName(app)}
                       {app.isSystem && <span className="chip chip-neutral">系统</span>}
                       {!app.deletable && !app.isSystem && (
                         <span className="chip chip-ask">受保护</span>
                       )}
                     </span>
                     <span className="app-meta">
+                      {appSecondaryName(app)
+                        ? `${appSecondaryName(app)} · `
+                        : ""}
                       {app.bundleId ?? "无 Bundle ID"}
                       {app.version ? ` · ${app.version}` : ""}
                     </span>
@@ -389,7 +661,18 @@ export function UninstallerPage({
                 </button>
               ))}
               {filteredApps.length === 0 && (
-                <p className="app-empty">没有匹配的应用。</p>
+                <div className="app-empty">
+                  <p>没有符合筛选条件的应用。</p>
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      className="btn small ghost"
+                      onClick={clearFilters}
+                    >
+                      清除筛选
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 
@@ -397,12 +680,18 @@ export function UninstallerPage({
               {selectedApp ? (
                 <>
                   <div className="app-detail-head">
-                    <div>
-                      <h3>{selectedApp.name}</h3>
-                      <p>
-                        {selectedApp.bundleId ?? "无 Bundle ID"}
-                        {selectedApp.version ? ` · ${selectedApp.version}` : ""}
-                      </p>
+                    <div className="app-detail-identity">
+                      <AppIconView app={selectedApp} icons={icons} variant="detail" />
+                      <div>
+                        <h3>{appDisplayName(selectedApp)}</h3>
+                        <p>
+                          {appSecondaryName(selectedApp)
+                            ? `${appSecondaryName(selectedApp)} · `
+                            : ""}
+                          {selectedApp.bundleId ?? "无 Bundle ID"}
+                          {selectedApp.version ? ` · ${selectedApp.version}` : ""}
+                        </p>
+                      </div>
                     </div>
                     <span className="app-detail-size">
                       {formatBytes(selectedApp.size)}
@@ -502,15 +791,29 @@ export function UninstallerPage({
                             ? "包含个人数据残留，必须逐项确认"
                             : "默认仅勾选可再生缓存与日志"}
                         </span>
-                        <button
-                          type="button"
-                          className="btn primary"
-                          onClick={() => setConfirmOpen(true)}
-                          disabled={residualsLoading || deleting}
-                        >
-                          <TrashIcon />
-                          卸载应用
-                        </button>
+                        <div className="app-action-buttons">
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            onClick={() => setConfirmMode("residuals")}
+                            disabled={
+                              residualsLoading ||
+                              deleting ||
+                              selectedResidualItems.length === 0
+                            }
+                          >
+                            仅清理残留
+                          </button>
+                          <button
+                            type="button"
+                            className="btn primary"
+                            onClick={() => setConfirmMode("uninstall")}
+                            disabled={residualsLoading || deleting}
+                          >
+                            <TrashIcon />
+                            卸载应用
+                          </button>
+                        </div>
                       </div>
                     </>
                   )}
@@ -559,16 +862,34 @@ export function UninstallerPage({
 
       <DeleteConfirmDialog
         open={confirmOpen}
-        count={selectedResidualItems.length + 1}
-        totalBytes={(selectedApp?.size ?? 0) + selectedResidualBytes}
+        count={
+          confirmMode === "residuals"
+            ? selectedResidualItems.length
+            : selectedResidualItems.length + 1
+        }
+        totalBytes={
+          confirmMode === "residuals"
+            ? selectedResidualBytes
+            : (selectedApp?.size ?? 0) + selectedResidualBytes
+        }
         busy={deleting}
-        title="确认卸载应用？"
-        notes={NOTES}
-        confirmLabel="卸载并移入废纸篓"
+        title={
+          confirmMode === "residuals"
+            ? selectedDisplayName
+              ? `确认清理「${selectedDisplayName}」的残留？`
+              : "确认清理应用残留？"
+            : selectedDisplayName
+              ? `确认卸载「${selectedDisplayName}」？`
+              : "确认卸载应用？"
+        }
+        notes={confirmNotes}
+        confirmLabel={
+          confirmMode === "residuals" ? "清理残留并移入废纸篓" : "卸载并移入废纸篓"
+        }
         requireAcknowledgement={hasAsk}
         acknowledgementLabel="我确认勾选的个人数据残留不再需要，并了解卸载后可能无法恢复。"
         danger={hasAsk}
-        onCancel={() => setConfirmOpen(false)}
+        onCancel={() => setConfirmMode(null)}
         onConfirm={(options) => void confirmUninstall(options)}
       />
     </div>

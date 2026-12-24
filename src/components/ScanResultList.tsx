@@ -23,8 +23,9 @@ export function ScanResultList({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
 
-  const allSelected = items.length > 0 && selected.size === items.length;
-  const partiallySelected = selected.size > 0 && !allSelected;
+  const selectedCount = items.filter((item) => selected.has(item.id)).length;
+  const allSelected = items.length > 0 && selectedCount === items.length;
+  const partiallySelected = selectedCount > 0 && !allSelected;
 
   useEffect(() => {
     if (selectAllRef.current) {

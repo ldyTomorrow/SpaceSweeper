@@ -80,6 +80,7 @@ export function SpaceAnalysisPage({
   const [deleting, setDeleting] = useState(false);
   const [report, setReport] = useState<DeleteReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
   const deleteInFlight = useRef(false);
 
   const scanning = status === "scanning";
@@ -101,9 +102,19 @@ export function SpaceAnalysisPage({
 
   useEffect(() => {
     setSelected(new Set());
+    setQuery("");
   }, [currentPath]);
 
   const children = currentNode?.children ?? [];
+  const filteredChildren = useMemo(() => {
+    const keyword = query.trim().toLowerCase();
+    if (!keyword) return children;
+    return children.filter(
+      (child) =>
+        child.name.toLowerCase().includes(keyword) ||
+        child.path.toLowerCase().includes(keyword),
+    );
+  }, [children, query]);
   const selectedNodes = useMemo(
     () => children.filter((child) => selected.has(child.id)),
     [children, selected],
@@ -154,7 +165,7 @@ export function SpaceAnalysisPage({
   };
 
   const toggleFile = (node: SpaceNode) => {
-    if (!node.deletable || node.isDir) return;
+    if (!node.deletable) return;
     setSelected((previous) => {
       const next = new Set(previous);
       if (next.has(node.id)) {
@@ -182,6 +193,9 @@ export function SpaceAnalysisPage({
     try {
       const paths = selectedNodes.map((node) => node.path);
       let result: DeleteReport;
+      const askTicket = hasAsk
+        ? await invoke<PermanentTicket>("prepare_ask_confirmation", { paths })
+        : null;
 
       if (permanent) {
         const ticket = await invoke<PermanentTicket>(
@@ -192,11 +206,13 @@ export function SpaceAnalysisPage({
           paths,
           token: ticket.token,
           allowAsk: hasAsk,
+          askToken: askTicket?.token,
         });
       } else {
         result = await invoke<DeleteReport>("move_items_to_trash", {
           paths,
           allowAsk: hasAsk,
+          confirmToken: askTicket?.token,
         });
       }
 
@@ -226,7 +242,7 @@ export function SpaceAnalysisPage({
           <p className="eyebrow">SPACE LENS · 空间分析</p>
           <h1>从树图看见空间去了哪里。</h1>
           <p className="lede">
-            按目录聚合大小，逐层下钻。目录节点只能定位，文件节点通过白名单后才可删除。
+            按目录聚合大小，逐层下钻。目录节点默认只能定位；只有可再生的缓存目录才允许整体移入废纸篓，文件节点通过白名单后才可删除。
           </p>
         </div>
 
@@ -251,7 +267,7 @@ export function SpaceAnalysisPage({
           </button>
           <p className="scope">
             <code>{currentNode ? displayHomePath(currentNode.path) : "主目录"}</code>
-            <span>只读分析 · 目录不可删除 · 删除默认进废纸篓</span>
+            <span>只读分析 · 可再生缓存目录可整删 · 删除默认进废纸篓</span>
           </p>
         </div>
       </section>
@@ -421,7 +437,7 @@ export function SpaceAnalysisPage({
             </h2>
             <p>
               {currentNode
-                ? `${formatCount(currentNode.fileCount)} 个文件 · 点击目录下钻，点击文件勾选`
+                ? `${formatCount(currentNode.fileCount)} 个文件 · 点击目录下钻，勾选文件或可整删缓存目录`
                 : "选择目录后开始分析。"}
             </p>
           </div>
@@ -475,6 +491,28 @@ export function SpaceAnalysisPage({
         )}
 
         {currentNode && children.length > 0 && (
+          <div className="space-filter">
+            <input
+              type="search"
+              className="search-input"
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setSelected(new Set());
+              }}
+              placeholder="在当前目录中筛选名称或路径…"
+              aria-label="筛选当前目录的子项"
+            />
+            {query.trim() !== "" && (
+              <span className="space-filter-count">
+                显示 {formatCount(filteredChildren.length)} /{" "}
+                {formatCount(children.length)} 项
+              </span>
+            )}
+          </div>
+        )}
+
+        {currentNode && children.length > 0 && (
           <div className="space-children">
             <div className="space-child-head" aria-hidden>
               <span />
@@ -483,10 +521,10 @@ export function SpaceAnalysisPage({
               <span>修改时间</span>
               <span>操作</span>
             </div>
-            {children.map((child) => (
+            {filteredChildren.map((child) => (
               <div className="space-child" key={child.id}>
                 <span className="space-child-check">
-                  {child.deletable && !child.isDir ? (
+                  {child.deletable ? (
                     <label className="checkbox">
                       <input
                         type="checkbox"
@@ -507,6 +545,9 @@ export function SpaceAnalysisPage({
                   <div className="space-child-title">
                     <span>{child.name}</span>
                     {child.isDir && <span className="chip chip-neutral">目录</span>}
+                    {child.isDir && child.deletable && (
+                      <span className="chip chip-safe">可整删缓存</span>
+                    )}
                     {child.safetyTier === "ask" && (
                       <span className="chip chip-ask">需确认</span>
                     )}
@@ -562,6 +603,12 @@ export function SpaceAnalysisPage({
                 </span>
               </div>
             ))}
+            {filteredChildren.length === 0 && (
+              <div className="empty-state is-compact">
+                <h3>没有匹配当前筛选的子项</h3>
+                <p>换一个关键词，或清空搜索框查看全部子项。</p>
+              </div>
+            )}
           </div>
         )}
 
@@ -615,14 +662,18 @@ export function SpaceAnalysisPage({
           <div className="selection">
             <span className="selection-mark" aria-hidden />
             <span>
-              已选 <strong>{formatCount(selectedNodes.length)}</strong> 个文件
+              已选 <strong>{formatCount(selectedNodes.length)}</strong> 项
             </span>
             <span className="selection-separator">·</span>
             <span className="selection-bytes">{formatBytes(selectedBytes)}</span>
           </div>
           <div className="actionbar-right">
             <span className="actionbar-hint">
-              {hasAsk ? "包含需确认文件，必须逐项确认" : "目录节点不可删除"}
+              {hasAsk
+                ? "包含需确认项，必须逐项确认"
+                : selectedNodes.some((node) => node.isDir)
+                  ? "包含可再生缓存目录，删除后应用会在需要时重新生成"
+                  : "仅可删除已通过白名单的项"}
             </span>
             <button
               type="button"
@@ -631,7 +682,7 @@ export function SpaceAnalysisPage({
               disabled={scanning}
             >
               <TrashIcon />
-              删除所选文件
+              删除所选
             </button>
           </div>
         </div>
@@ -642,15 +693,15 @@ export function SpaceAnalysisPage({
         count={selectedNodes.length}
         totalBytes={selectedBytes}
         busy={deleting}
-        title={hasAsk ? "确认删除需确认文件？" : "确认删除所选文件？"}
+        title={hasAsk ? "确认删除需确认内容？" : "确认删除所选内容？"}
         notes={[
-          "只删除你勾选的文件，不会删除目录或未选中的内容。",
+          "只删除你勾选的条目；可整删目录仅限可再生缓存目录，不会影响其他目录。",
           "默认移入废纸篓，可在废纸篓中「放回原处」恢复。",
           hasAsk
             ? "所选内容包含需确认区域，删除后可能无法恢复。"
-            : "文件删除前仍会再次经过白名单与版本库校验。",
+            : "删除前仍会再次经过白名单与版本库校验。",
         ]}
-        confirmLabel="删除所选文件"
+        confirmLabel="删除所选"
         requireAcknowledgement={hasAsk}
         acknowledgementLabel="我已确认这些文件不再需要，并了解可能无法恢复。"
         danger={hasAsk}

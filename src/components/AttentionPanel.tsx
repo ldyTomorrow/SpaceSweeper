@@ -21,9 +21,9 @@ interface AttentionProgress {
 }
 
 const NOTES = [
-  "设备符号、Docker 容器与卷、模拟器设备、模型缓存和 iOS 备份都属于需确认内容。",
-  "删除后可能无法恢复，部分内容需要重新连接设备或重新下载。",
-  "运行中的 Docker、Xcode 或模拟器会被安全守卫自动跳过。",
+  "设备符号、Xcode 归档、HTTP/WebKit 数据、沙盒容器缓存、Docker 容器与卷、模拟器设备、模型缓存和 iOS 备份都属于需确认内容。",
+  "沙盒应用只清理其 Caches 子目录，不会删除聊天记录、设置或文档。",
+  "删除后可能无法恢复，部分内容需要重新连接设备或重新下载；运行中的 Docker、Xcode 或模拟器会被安全守卫自动跳过。",
 ];
 
 export function AttentionPanel() {
@@ -38,6 +38,7 @@ export function AttentionPanel() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const scanInFlight = useRef(false);
+  const scanIdRef = useRef<string | null>(null);
   const deleteInFlight = useRef(false);
 
   const selectedItems = useMemo(
@@ -64,6 +65,10 @@ export function AttentionPanel() {
   const startScan = async () => {
     if (scanInFlight.current) return;
     scanInFlight.current = true;
+    const scanId = `attention-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2)}`;
+    scanIdRef.current = scanId;
 
     setScanning(true);
     setHasScanned(false);
@@ -113,15 +118,27 @@ export function AttentionPanel() {
 
     try {
       const result = await invoke<ScanSummary>("scan_attention_areas", {
+        scanId,
         onEvent: channel,
       });
       setSummary(result);
     } catch (scanError) {
       setError(toErrorMessage(scanError));
     } finally {
+      scanIdRef.current = null;
       scanInFlight.current = false;
       setScanning(false);
       setHasScanned(true);
+    }
+  };
+
+  const cancelScan = async () => {
+    const scanId = scanIdRef.current;
+    if (!scanId) return;
+    try {
+      await invoke<boolean>("cancel_scan", { scanId });
+    } catch (cancelError) {
+      setError(toErrorMessage(cancelError));
     }
   };
 
@@ -146,6 +163,10 @@ export function AttentionPanel() {
       const paths = selectedItems.map((item) => item.path);
       let result: DeleteReport;
 
+      // ask 档删除必须携带后端签发的路径绑定票据。
+      const askTicket = await invoke<PermanentTicket>("prepare_ask_confirmation", {
+        paths,
+      });
       if (permanent) {
         const ticket = await invoke<PermanentTicket>(
           "prepare_permanent_delete",
@@ -155,11 +176,13 @@ export function AttentionPanel() {
           paths,
           token: ticket.token,
           allowAsk: true,
+          askToken: askTicket.token,
         });
       } else {
         result = await invoke<DeleteReport>("move_items_to_trash", {
           paths,
           allowAsk: true,
+          confirmToken: askTicket.token,
         });
       }
 
@@ -297,6 +320,22 @@ export function AttentionPanel() {
                 )}`
               : "准备中"}
           </span>
+          <button
+            type="button"
+            className="btn ghost small"
+            onClick={() => void cancelScan()}
+          >
+            停止扫描
+          </button>
+        </div>
+      )}
+
+      {summary?.cancelled && !scanning && (
+        <div className="notice">
+          <div className="notice-copy">
+            <strong>扫描已取消</strong>
+            <p>当前只显示取消前已读取并计算完成的条目，可重新扫描获取完整结果。</p>
+          </div>
         </div>
       )}
 

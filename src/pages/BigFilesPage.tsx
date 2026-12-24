@@ -1,11 +1,13 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { DeleteReport, LargeFileItem, PermanentTicket } from "../types";
 import { useLargeFilesScan } from "../hooks/useLargeFilesScan";
 import { DeleteConfirmDialog } from "../components/DeleteConfirmDialog";
 import type { DeleteConfirmOptions } from "../components/DeleteConfirmDialog";
+import { CustomRootPicker } from "../components/CustomRootPicker";
 import { FdaNotice } from "../components/FdaNotice";
 import { LargeFileList } from "../components/LargeFileList";
+import { isStringArray, readStored, writeStored } from "../lib/persist";
 import {
   AlertIcon,
   CheckIcon,
@@ -39,6 +41,21 @@ const OLD_AGE_OPTIONS = [
   { label: "2 年", value: 730 },
   { label: "3 年", value: 1095 },
 ];
+
+const TOP_N_OPTIONS = [
+  { label: "50 项", value: 50 },
+  { label: "100 项", value: 100 },
+  { label: "200 项", value: 200 },
+];
+
+const DEFAULT_ROOT_NAMES = ROOT_OPTIONS.map((root) => root.name);
+const STORAGE_KEYS = {
+  roots: "spacesweeper.large.roots",
+  customRoots: "spacesweeper.large.customRoots",
+  minSize: "spacesweeper.large.minSizeBytes",
+  oldDays: "spacesweeper.large.oldDays",
+  topN: "spacesweeper.large.topN",
+} as const;
 
 type TabKey = "big" | "old" | "installers";
 
@@ -80,11 +97,46 @@ export function BigFilesPage({
     clearError,
   } = scan;
 
-  const [selectedRoots, setSelectedRoots] = useState<Set<string>>(
-    new Set(ROOT_OPTIONS.map((root) => root.name)),
+  const [selectedRoots, setSelectedRoots] = useState<Set<string>>(() => {
+    const stored = readStored<string[]>(
+      STORAGE_KEYS.roots,
+      DEFAULT_ROOT_NAMES,
+      isStringArray,
+    );
+    return new Set(stored);
+  });
+  const [customRoots, setCustomRoots] = useState<string[]>(() =>
+    readStored<string[]>(STORAGE_KEYS.customRoots, [], isStringArray).filter(
+      (path) => path.startsWith("/"),
+    ),
   );
-  const [minSizeBytes, setMinSizeBytes] = useState(100 * MB);
-  const [oldDays, setOldDays] = useState(365);
+  const [minSizeBytes, setMinSizeBytes] = useState(() =>
+    readStored<number>(
+      STORAGE_KEYS.minSize,
+      100 * MB,
+      (value): value is number =>
+        typeof value === "number" &&
+        MIN_SIZE_OPTIONS.some((option) => option.value === value),
+    ),
+  );
+  const [oldDays, setOldDays] = useState(() =>
+    readStored<number>(
+      STORAGE_KEYS.oldDays,
+      365,
+      (value): value is number =>
+        typeof value === "number" &&
+        OLD_AGE_OPTIONS.some((option) => option.value === value),
+    ),
+  );
+  const [topN, setTopN] = useState(() =>
+    readStored<number>(
+      STORAGE_KEYS.topN,
+      50,
+      (value): value is number =>
+        typeof value === "number" &&
+        TOP_N_OPTIONS.some((option) => option.value === value),
+    ),
+  );
   const [activeTab, setActiveTab] = useState<TabKey>("big");
   const [selectedByTab, setSelectedByTab] = useState<
     Record<TabKey, Set<string>>
@@ -99,6 +151,22 @@ export function BigFilesPage({
   const [error, setError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const deleteInFlight = useRef(false);
+
+  useEffect(() => {
+    writeStored(STORAGE_KEYS.roots, Array.from(selectedRoots));
+  }, [selectedRoots]);
+  useEffect(() => {
+    writeStored(STORAGE_KEYS.customRoots, customRoots);
+  }, [customRoots]);
+  useEffect(() => {
+    writeStored(STORAGE_KEYS.minSize, minSizeBytes);
+  }, [minSizeBytes]);
+  useEffect(() => {
+    writeStored(STORAGE_KEYS.oldDays, oldDays);
+  }, [oldDays]);
+  useEffect(() => {
+    writeStored(STORAGE_KEYS.topN, topN);
+  }, [topN]);
 
   const scanning = status === "scanning";
   const lists: Record<TabKey, LargeFileItem[]> = { big, old, installers };
@@ -154,7 +222,7 @@ export function BigFilesPage({
       minSizeBytes,
       oldDays,
       installerDays: 180,
-      topN: 50,
+      topN,
     });
   };
 
@@ -207,6 +275,15 @@ export function BigFilesPage({
     setOldDays(value);
     markDirty();
   };
+
+  const selectTopN = (value: number) => {
+    setTopN(value);
+    markDirty();
+  };
+
+  const customRootCount = Array.from(selectedRoots).filter((root) =>
+    root.startsWith("/"),
+  ).length;
 
   const revealInFinder = async (path: string) => {
     try {
@@ -278,7 +355,7 @@ export function BigFilesPage({
           <p className="eyebrow">LARGE FILES · 大文件</p>
           <h1>把遗忘的空间找回来。</h1>
           <p className="lede">
-            扫描下载、桌面、文档和影片目录，只读取文件元数据。
+            扫描下载、桌面、文档、影片以及你主动添加的自定义目录，只读取文件元数据。
             版本库、隐藏目录与系统文件不会被发现，也不会被删除。
           </p>
         </div>
@@ -294,7 +371,11 @@ export function BigFilesPage({
             {scanning ? "扫描中…" : hasResults ? "重新扫描" : "开始扫描"}
           </button>
           <p className="scope">
-            <code>下载 / 桌面 / 文档 / 影片</code>
+            <code>
+              {customRootCount > 0
+                ? `下载 / 桌面 / 文档 / 影片 + ${customRootCount} 个自定义目录`
+                : "下载 / 桌面 / 文档 / 影片"}
+            </code>
             <span>只读元数据 · 默认移入废纸篓</span>
           </p>
         </div>
@@ -400,6 +481,26 @@ export function BigFilesPage({
         </div>
       )}
 
+      {summary && summary.skippedRoots.length > 0 && (
+        <div className="notice is-warn">
+          <span className="notice-icon">
+            <AlertIcon size={20} />
+          </span>
+          <div className="notice-copy">
+            <strong>
+              {summary.skippedRoots.length} 个扫描目录被跳过
+            </strong>
+            <ul className="skipped-roots">
+              {summary.skippedRoots.map((root) => (
+                <li key={`${root.name}-${root.reason}`}>
+                  <code>{root.name}</code>：{root.reason}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
       <section className="scan-options" aria-label="扫描选项">
         <div className="option-group">
           <span className="option-label">扫描目录</span>
@@ -419,7 +520,21 @@ export function BigFilesPage({
                 <small>{root.path}</small>
               </button>
             ))}
+            <CustomRootPicker
+              customRoots={customRoots}
+              selectedRoots={selectedRoots}
+              disabled={scanning}
+              onChange={(nextCustomRoots, nextSelectedRoots) => {
+                setCustomRoots(nextCustomRoots);
+                setSelectedRoots(nextSelectedRoots);
+              }}
+              onDirty={markDirty}
+              onError={setError}
+            />
           </div>
+          <span className="option-note">
+            自定义目录仅对本次会话授权删除，重启应用后需要重新选择。
+          </span>
         </div>
 
         <div className="option-group">
@@ -461,6 +576,27 @@ export function BigFilesPage({
             ))}
           </div>
           <span className="option-note">旧安装包固定 ≥50 MB、≥180 天</span>
+        </div>
+
+        <div className="option-group">
+          <span className="option-label">每个分组数量</span>
+          <div className="option-chips">
+            {TOP_N_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={`option-chip is-compact${
+                  topN === option.value ? " is-active" : ""
+                }`}
+                onClick={() => selectTopN(option.value)}
+                disabled={scanning}
+                aria-pressed={topN === option.value}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          <span className="option-note">大文件 / 旧文件 / 旧安装包分别保留前 N 项</span>
         </div>
       </section>
 

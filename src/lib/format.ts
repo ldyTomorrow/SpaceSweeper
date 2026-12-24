@@ -1,3 +1,5 @@
+import type { InstalledApp } from "../types";
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
 
@@ -41,4 +43,19 @@ export function toErrorMessage(error: unknown): string {
   if (typeof error === "string") return error;
   if (error instanceof Error) return error.message;
   return JSON.stringify(error);
+}
+
+/** 优先展示中文名；没有中文名时回退到应用包内的原始名称。 */
+export function appDisplayName(
+  app: Pick<InstalledApp, "name" | "localizedName">,
+): string {
+  return app.localizedName?.trim() || app.name;
+}
+
+/** 中文名与原始英文名不同时，返回英文名作为次要信息。 */
+export function appSecondaryName(
+  app: Pick<InstalledApp, "name" | "localizedName">,
+): string | null {
+  const display = appDisplayName(app);
+  return app.name && app.name !== display ? app.name : null;
 }

@@ -9,18 +9,22 @@
 //! 需确认区域（ask 档）走独立入口：默认不勾选，只有用户显式确认后才允许删除。
 //!
 //! 明确不在发现范围：
-//! - `~/Library/Containers`、`~/Library/Application Support`：可能包含聊天记录、虚拟机镜像等个人数据；
+//! - `~/Library/Containers`、`~/Library/Application Support` 的**根目录与个人数据**：
+//!   可能包含聊天记录、虚拟机镜像等。唯一的例外是沙盒容器内的 `Caches` 子目录
+//!   （`Data/Library/Caches`、Group Containers 的 `Library/Caches`），它们仅能经 ask 档逐项确认清理；
 //! - `~/Library/Preferences`：应用设置，不属于缓存；
 //! - `/System`、`/usr`、`/bin`：系统文件，只读且不可回收。
-//! 这些目录即使被误传入 cleaner，也会被 safety.rs 拒绝。
+//!   这些目录即使被误传入 cleaner，也会被 safety.rs 拒绝。
 
-use crate::fs_util::path_size;
-use crate::safety::{SafetyPolicy, SafetyTier};
+use crate::fs_util::path_size_with_cancel;
+use crate::safety::{system_temp_root, SafetyPolicy, SafetyTier};
 use rayon::prelude::*;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Instant, UNIX_EPOCH};
 use tauri::ipc::Channel;
 
@@ -66,6 +70,7 @@ pub enum ScanEvent {
         skipped_entries: u64,
         denied_entries: u64,
         duration_ms: u64,
+        cancelled: bool,
     },
 }
 
@@ -79,6 +84,7 @@ pub struct ScanSummary {
     pub skipped_entries: u64,
     pub denied_entries: u64,
     pub duration_ms: u64,
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +105,7 @@ struct Candidate {
 pub fn scan_library_caches(
     channel: &Channel<ScanEvent>,
     groups: Option<Vec<String>>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<ScanSummary, String> {
     let home = dirs::home_dir().ok_or_else(|| "无法定位当前用户主目录".to_string())?;
     let (sources, labels) = resolve_cache_sources(&home, groups.as_deref())?;
@@ -116,6 +123,10 @@ pub fn scan_library_caches(
     for source in &sources {
         skipped_entries += collect_cache_children(&source.path, source, &mut candidates);
     }
+    // 同一路径可能同时出现在多个分组（例如 ~/Library/Caches/pip 既属于 app 也属于 packages），
+    // 去重避免前端出现重复条目与重复计数。
+    let mut seen = HashSet::new();
+    candidates.retain(|candidate| seen.insert(candidate.path.clone()));
 
     if candidates.is_empty() {
         return Err("所选缓存目录不存在或暂时无法读取".to_string());
@@ -129,6 +140,7 @@ pub fn scan_library_caches(
         &policy,
         SafetyTier::Safe,
         skipped_entries,
+        &cancel,
     )
 }
 
@@ -136,6 +148,7 @@ pub fn scan_library_caches(
 pub fn scan_attention_areas(
     channel: &Channel<ScanEvent>,
     policy: &SafetyPolicy,
+    cancel: Arc<AtomicBool>,
 ) -> Result<ScanSummary, String> {
     let home = dirs::home_dir().ok_or_else(|| "无法定位当前用户主目录".to_string())?;
     let mut candidates = Vec::new();
@@ -148,6 +161,7 @@ pub fn scan_attention_areas(
         let note = attention_note(root, &home);
         skipped_entries += collect_attention_children(root, note, &mut candidates);
     }
+    skipped_entries += collect_container_caches(&home, &mut candidates);
 
     if candidates.is_empty() {
         return Err("需确认区域不存在或暂时无法读取".to_string());
@@ -160,6 +174,7 @@ pub fn scan_attention_areas(
         policy,
         SafetyTier::Ask,
         skipped_entries,
+        &cancel,
     )
 }
 
@@ -218,6 +233,50 @@ fn collect_attention_children(root: &Path, note: &'static str, output: &mut Vec<
     skipped
 }
 
+/// 收集沙盒应用容器内的缓存子目录（ask 档）。
+///
+/// 只把每个容器自己的 `Caches` 目录作为条目，绝不把容器根或 `Data` 根放进结果；
+/// 删除某个应用的缓存不会触及它的聊天记录、设置或文档。
+fn collect_container_caches(home: &Path, output: &mut Vec<Candidate>) -> u64 {
+    const BASES: [(&str, &str); 2] = [
+        ("Library/Containers", "Data/Library/Caches"),
+        ("Library/Group Containers", "Library/Caches"),
+    ];
+    let mut skipped = 0;
+
+    for (base_relative, cache_relative) in BASES {
+        let base = home.join(base_relative);
+        let Ok(read_dir) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in read_dir {
+            let Ok(entry) = entry else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                skipped += 1;
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            let cache_path = entry.path().join(cache_relative);
+            match fs::symlink_metadata(&cache_path) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    output.push(Candidate {
+                        path: cache_path,
+                        category: "沙盒应用缓存",
+                        reason: "沙盒应用缓存子目录：仅清理该应用的缓存，不会删除聊天记录、设置或文档；删除后应用会按需重建",
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    skipped
+}
+
 fn scan_candidates(
     channel: &Channel<ScanEvent>,
     root_label: &str,
@@ -225,6 +284,7 @@ fn scan_candidates(
     policy: &SafetyPolicy,
     expected_tier: SafetyTier,
     skipped_entries: u64,
+    cancel: &AtomicBool,
 ) -> Result<ScanSummary, String> {
     let started_at = Instant::now();
     let total_entries = candidates.len();
@@ -244,11 +304,17 @@ fn scan_candidates(
     let item_count = AtomicUsize::new(0);
 
     candidates.par_iter().for_each(|candidate| {
-        let (item, skipped) = build_item(candidate, policy, expected_tier);
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let (item, skipped) = build_item(candidate, policy, expected_tier, cancel);
         denied_entries.fetch_add(skipped, Ordering::Relaxed);
         let done = items_done.fetch_add(1, Ordering::Relaxed) + 1;
 
         if let Some(item) = item {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             item_count.fetch_add(1, Ordering::Relaxed);
             let files = file_count.fetch_add(item.file_count, Ordering::Relaxed) + item.file_count;
             let bytes = total_bytes.fetch_add(item.size, Ordering::Relaxed) + item.size;
@@ -278,6 +344,7 @@ fn scan_candidates(
         }
     });
 
+    let cancelled = cancel.load(Ordering::Relaxed);
     let duration_ms = started_at.elapsed().as_millis() as u64;
     let summary = ScanSummary {
         root: root_label.to_string(),
@@ -287,6 +354,7 @@ fn scan_candidates(
         skipped_entries,
         denied_entries: denied_entries.load(Ordering::Relaxed),
         duration_ms,
+        cancelled,
     };
 
     channel
@@ -297,6 +365,7 @@ fn scan_candidates(
             skipped_entries: summary.skipped_entries,
             denied_entries: summary.denied_entries,
             duration_ms,
+            cancelled,
         })
         .map_err(|error| format!("扫描完成但无法发送汇总：{error}"))?;
 
@@ -307,6 +376,7 @@ fn build_item(
     candidate: &Candidate,
     policy: &SafetyPolicy,
     expected_tier: SafetyTier,
+    cancel: &AtomicBool,
 ) -> (Option<CacheItem>, u64) {
     let path = candidate.path.as_path();
 
@@ -316,7 +386,10 @@ fn build_item(
         _ => return (None, 1),
     }
 
-    let size = path_size(path);
+    let size = path_size_with_cancel(path, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        return (None, size.skipped);
+    }
     // 空目录/空文件没有回收价值，不进入列表。
     if size.bytes == 0 {
         return (None, size.skipped);
@@ -386,6 +459,16 @@ fn resolve_cache_sources(
                     "日志文件：删除后应用会在需要时重新生成，通常不影响文档与设置",
                 );
             }
+            "temp" => {
+                labels.push("临时文件");
+                if let Some(temp_root) = system_temp_root() {
+                    add(
+                        temp_root,
+                        "临时文件",
+                        "用户临时文件：系统与应用会按需重建；运行中的程序可能正在使用其中文件",
+                    );
+                }
+            }
             "developer" => {
                 labels.push("开发者缓存");
                 add(
@@ -416,10 +499,17 @@ fn resolve_cache_sources(
                     "包管理器缓存",
                     "Gradle 依赖缓存：删除后下次构建会重新下载",
                 );
+                // macOS 上 pip 默认缓存位置是 ~/Library/Caches/pip；
+                // XDG 路径 ~/.cache/pip 在部分环境或旧配置下仍会使用。
+                add(
+                    home.join("Library/Caches/pip"),
+                    "包管理器缓存",
+                    "pip 下载缓存（macOS 默认位置）：删除后需要时会重新下载",
+                );
                 add(
                     home.join(".cache/pip"),
                     "包管理器缓存",
-                    "pip 下载缓存：删除后需要时会重新下载",
+                    "pip 下载缓存（XDG 路径）：删除后需要时会重新下载",
                 );
                 add(
                     home.join(".cargo/registry/cache"),
@@ -446,6 +536,12 @@ fn attention_note(root: &Path, home: &Path) -> &'static str {
 
     if relative.contains("iOS DeviceSupport") {
         "设备符号文件：删除后需要重新连接设备生成，部分旧系统版本可能无法再生"
+    } else if relative.contains("Xcode/Archives") {
+        "Xcode 归档包：包含历史构建包与符号文件，删除后无法恢复，通常仍可从源码重新归档"
+    } else if relative.contains("Library/HTTPStorages") {
+        "HTTP 存储：应用网络缓存与本地存储，删除后应用可能重新登录或重新缓存"
+    } else if relative.contains("Library/WebKit") {
+        "WebKit 应用数据：部分应用的网页存储与缓存，删除后应用会重新生成"
     } else if relative.contains("com.docker.docker") {
         "容器、镜像与卷数据：删除会丢失全部容器数据，且无法恢复"
     } else if relative.contains("CoreSimulator/Devices") {
@@ -472,6 +568,7 @@ fn modified_ms(metadata: &fs::Metadata) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs_util::path_size;
 
     #[test]
     fn modified_time_is_serializable() {
@@ -480,6 +577,40 @@ mod tests {
         fs::write(&file, b"hello").unwrap();
         let metadata = fs::symlink_metadata(&file).unwrap();
         assert!(modified_ms(&metadata).is_some());
+    }
+
+    #[test]
+    fn collects_container_cache_directories_only() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path();
+        let app_cache = home.join("Library/Containers/com.example.app/Data/Library/Caches");
+        fs::create_dir_all(&app_cache).unwrap();
+        fs::write(app_cache.join("blob.bin"), vec![0u8; 4096]).unwrap();
+        let group_cache = home.join("Library/Group Containers/TEAM.group.example/Library/Caches");
+        fs::create_dir_all(&group_cache).unwrap();
+        fs::write(group_cache.join("blob.bin"), b"x").unwrap();
+        fs::create_dir_all(home.join("Library/Containers/com.example.app/Data/Documents")).unwrap();
+
+        let mut candidates = Vec::new();
+        collect_container_caches(home, &mut candidates);
+        let paths: Vec<_> = candidates.iter().map(|c| c.path.clone()).collect();
+        assert!(paths.contains(&app_cache));
+        assert!(paths.contains(&group_cache));
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|p| p.file_name().unwrap() == "Caches"));
+    }
+
+    #[test]
+    fn packages_group_includes_both_pip_cache_locations() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let home = temp.path();
+        fs::create_dir_all(home.join("Library/Caches/pip")).unwrap();
+        fs::create_dir_all(home.join(".cache/pip")).unwrap();
+
+        let (sources, _) = resolve_cache_sources(home, Some(&["packages".to_string()])).unwrap();
+        let paths: Vec<_> = sources.iter().map(|source| source.path.clone()).collect();
+        assert!(paths.contains(&home.join("Library/Caches/pip")));
+        assert!(paths.contains(&home.join(".cache/pip")));
     }
 
     #[test]
@@ -521,18 +652,23 @@ mod tests {
             category: "应用缓存",
             reason: "测试",
         };
-        assert!(build_item(&root_candidate, &policy, SafetyTier::Safe)
-            .0
-            .is_none());
+        let cancel = AtomicBool::new(false);
+        assert!(
+            build_item(&root_candidate, &policy, SafetyTier::Safe, &cancel)
+                .0
+                .is_none()
+        );
 
         let child_candidate = Candidate {
             path: file,
             category: "应用缓存",
             reason: "测试",
         };
-        assert!(build_item(&child_candidate, &policy, SafetyTier::Safe)
-            .0
-            .is_some());
+        assert!(
+            build_item(&child_candidate, &policy, SafetyTier::Safe, &cancel)
+                .0
+                .is_some()
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   DeleteReport,
@@ -8,7 +8,17 @@ import type {
 import { useDuplicateScan } from "../hooks/useDuplicateScan";
 import { DeleteConfirmDialog } from "../components/DeleteConfirmDialog";
 import type { DeleteConfirmOptions } from "../components/DeleteConfirmDialog";
+import { CustomRootPicker } from "../components/CustomRootPicker";
 import { FdaNotice } from "../components/FdaNotice";
+import { isStringArray, readStored, writeStored } from "../lib/persist";
+import {
+  allSelectableIds,
+  applyKeepOverrides,
+  buildDuplicateDeletion,
+  selectableIds,
+  toggleId,
+  toggleMany,
+} from "../lib/selection";
 import {
   AlertIcon,
   CheckIcon,
@@ -38,8 +48,22 @@ const MIN_SIZE_OPTIONS = [
   { label: "100 MB", value: 100 * MB },
 ];
 
+const MAX_GROUPS_OPTIONS = [
+  { label: "50 组", value: 50 },
+  { label: "200 组", value: 200 },
+  { label: "500 组", value: 500 },
+];
+
+const DEFAULT_ROOT_NAMES = ROOT_OPTIONS.map((root) => root.name);
+const STORAGE_KEYS = {
+  roots: "spacesweeper.duplicates.roots",
+  customRoots: "spacesweeper.duplicates.customRoots",
+  minSize: "spacesweeper.duplicates.minSizeBytes",
+  maxGroups: "spacesweeper.duplicates.maxGroups",
+} as const;
+
 const NOTES = [
-  "每组至少保留一份，保留项已锁定，不能勾选删除。",
+  "每组至少保留一份，保留项已锁定，不能勾选删除；可以在结果中切换保留哪一份。",
   "删除前后端会重新校验保留项存在且内容哈希一致。",
   "删除默认移入废纸篓，可在废纸篓中恢复。",
 ];
@@ -68,49 +92,92 @@ export function DuplicatesPage({
     clearError,
   } = scan;
 
-  const [selectedRoots, setSelectedRoots] = useState<Set<string>>(
-    new Set(ROOT_OPTIONS.map((root) => root.name)),
+  const [selectedRoots, setSelectedRoots] = useState<Set<string>>(() => {
+    const stored = readStored<string[]>(
+      STORAGE_KEYS.roots,
+      DEFAULT_ROOT_NAMES,
+      isStringArray,
+    );
+    return new Set(stored);
+  });
+  const [customRoots, setCustomRoots] = useState<string[]>(() =>
+    readStored<string[]>(STORAGE_KEYS.customRoots, [], isStringArray).filter(
+      (path) => path.startsWith("/"),
+    ),
   );
-  const [minSizeBytes, setMinSizeBytes] = useState(1 * MB);
+  const [minSizeBytes, setMinSizeBytes] = useState(() =>
+    readStored<number>(
+      STORAGE_KEYS.minSize,
+      1 * MB,
+      (value): value is number =>
+        typeof value === "number" &&
+        MIN_SIZE_OPTIONS.some((option) => option.value === value),
+    ),
+  );
+  const [maxGroups, setMaxGroups] = useState(() =>
+    readStored<number>(
+      STORAGE_KEYS.maxGroups,
+      200,
+      (value): value is number =>
+        typeof value === "number" &&
+        MAX_GROUPS_OPTIONS.some((option) => option.value === value),
+    ),
+  );
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [keepOverrides, setKeepOverrides] = useState<Record<string, string>>(
+    {},
+  );
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [report, setReport] = useState<DeleteReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const deleteInFlight = useRef(false);
 
+  useEffect(() => {
+    writeStored(STORAGE_KEYS.roots, Array.from(selectedRoots));
+  }, [selectedRoots]);
+  useEffect(() => {
+    writeStored(STORAGE_KEYS.customRoots, customRoots);
+  }, [customRoots]);
+  useEffect(() => {
+    writeStored(STORAGE_KEYS.minSize, minSizeBytes);
+  }, [minSizeBytes]);
+  useEffect(() => {
+    writeStored(STORAGE_KEYS.maxGroups, maxGroups);
+  }, [maxGroups]);
+
+  // 用户在界面上切换“保留哪一份”时，以覆盖表为准；默认保留项来自后端扫描结果。
+  const displayGroups = useMemo(
+    () => applyKeepOverrides(groups, keepOverrides),
+    [groups, keepOverrides],
+  );
+
   const scanning = status === "scanning";
   const displayError = error ?? scanError;
+  const customRootCount = Array.from(selectedRoots).filter((root) =>
+    root.startsWith("/"),
+  ).length;
 
-  const selectedGroups = useMemo(() => {
-    return groups
-      .map((group) => {
-        const keep = group.files.find((file) => file.isKeep);
-        if (!keep) return null;
-        const deletePaths = group.files
-          .filter((file) => !file.isKeep && selected.has(file.id))
-          .map((file) => file.path);
-        if (deletePaths.length === 0) return null;
-        return { id: group.id, keepPath: keep.path, deletePaths };
-      })
-      .filter((group): group is NonNullable<typeof group> => group !== null);
-  }, [groups, selected]);
+  const selectedGroups = useMemo(
+    () => buildDuplicateDeletion(displayGroups, selected),
+    [displayGroups, selected],
+  );
 
   const selectedFiles = useMemo(
     () =>
-      groups.flatMap((group) =>
+      displayGroups.flatMap((group) =>
         group.files.filter((file) => !file.isKeep && selected.has(file.id)),
       ),
-    [groups, selected],
+    [displayGroups, selected],
   );
   const selectedBytes = useMemo(
     () => selectedFiles.reduce((total, file) => total + file.size, 0),
     [selectedFiles],
   );
-  const totalGroups = groups.length;
+  const totalGroups = displayGroups.length;
   const totalFiles = useMemo(
-    () => groups.reduce((total, group) => total + group.totalFiles, 0),
-    [groups],
+    () => displayGroups.reduce((total, group) => total + group.totalFiles, 0),
+    [displayGroups],
   );
   const reclaimable = summary?.reclaimableBytes ?? 0;
   const filesScanned = summary?.filesScanned ?? progress?.filesScanned ?? 0;
@@ -123,53 +190,31 @@ export function DuplicatesPage({
       : "—";
 
   const toggleRoot = (name: string) => {
-    setSelectedRoots((previous) => {
-      const next = new Set(previous);
-      if (next.has(name)) {
-        next.delete(name);
-      } else {
-        next.add(name);
-      }
-      return next;
-    });
+    setSelectedRoots((previous) => toggleId(previous, name));
   };
 
   const toggleFile = (id: string) => {
-    setSelected((previous) => {
-      const next = new Set(previous);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
+    setSelected((previous) => toggleId(previous, id));
   };
 
   const toggleGroup = (group: DuplicateGroup) => {
-    const selectable = group.files.filter((file) => !file.isKeep);
-    setSelected((previous) => {
-      const next = new Set(previous);
-      const allSelected = selectable.every((file) => next.has(file.id));
-      for (const file of selectable) {
-        if (allSelected) {
-          next.delete(file.id);
-        } else {
-          next.add(file.id);
-        }
-      }
-      return next;
-    });
+    const ids = selectableIds(group);
+    setSelected((previous) => toggleMany(previous, ids));
   };
 
   const toggleAll = () => {
+    setSelected((previous) =>
+      toggleMany(previous, allSelectableIds(displayGroups)),
+    );
+  };
+
+  const setKeepFile = (groupId: string, fileId: string) => {
+    setKeepOverrides((previous) => ({ ...previous, [groupId]: fileId }));
     setSelected((previous) => {
-      const allIds = groups.flatMap((group) =>
-        group.files.filter((file) => !file.isKeep).map((file) => file.id),
-      );
-      const allSelected =
-        allIds.length > 0 && allIds.every((id) => previous.has(id));
-      return allSelected ? new Set() : new Set(allIds);
+      if (!previous.has(fileId)) return previous;
+      const next = new Set(previous);
+      next.delete(fileId);
+      return next;
     });
   };
 
@@ -179,13 +224,14 @@ export function DuplicatesPage({
       return;
     }
     setSelected(new Set());
+    setKeepOverrides({});
     setReport(null);
     setError(null);
 
     const options: DuplicateScanOptions = {
       roots: Array.from(selectedRoots),
       minSizeBytes,
-      maxGroups: 200,
+      maxGroups,
     };
     await start(options);
   };
@@ -232,7 +278,7 @@ export function DuplicatesPage({
           <h1>相同内容，只保留一份。</h1>
           <p className="lede">
             大小分组、前 4 KB 哈希、完整 BLAKE3 三段式检测。
-            每组至少保留一份，保留项不可勾选。
+            每组至少保留一份，可随时切换保留哪一份，其余副本才会被删除。
           </p>
         </div>
 
@@ -247,7 +293,11 @@ export function DuplicatesPage({
             {scanning ? "扫描中…" : summary ? "重新扫描" : "开始扫描"}
           </button>
           <p className="scope">
-            <code>下载 / 桌面 / 文档 / 影片</code>
+            <code>
+              {customRootCount > 0
+                ? `下载 / 桌面 / 文档 / 影片 + ${customRootCount} 个自定义目录`
+                : "下载 / 桌面 / 文档 / 影片"}
+            </code>
             <span>只读取文件内容做哈希，不上传任何数据</span>
           </p>
         </div>
@@ -324,6 +374,24 @@ export function DuplicatesPage({
         </div>
       )}
 
+      {summary && summary.skippedRoots.length > 0 && (
+        <div className="notice is-warn">
+          <span className="notice-icon">
+            <AlertIcon size={20} />
+          </span>
+          <div className="notice-copy">
+            <strong>{summary.skippedRoots.length} 个扫描目录被跳过</strong>
+            <ul className="skipped-roots">
+              {summary.skippedRoots.map((root) => (
+                <li key={`${root.name}-${root.reason}`}>
+                  <code>{root.name}</code>：{root.reason}
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
       <section className="scan-options" aria-label="重复文件扫描选项">
         <div className="option-group">
           <span className="option-label">扫描目录</span>
@@ -343,7 +411,20 @@ export function DuplicatesPage({
                 <small>{root.path}</small>
               </button>
             ))}
+            <CustomRootPicker
+              customRoots={customRoots}
+              selectedRoots={selectedRoots}
+              disabled={scanning}
+              onChange={(nextCustomRoots, nextSelectedRoots) => {
+                setCustomRoots(nextCustomRoots);
+                setSelectedRoots(nextSelectedRoots);
+              }}
+              onError={setError}
+            />
           </div>
+          <span className="option-note">
+            自定义目录仅对本次会话授权删除，重启应用后需要重新选择。
+          </span>
         </div>
 
         <div className="option-group">
@@ -367,6 +448,27 @@ export function DuplicatesPage({
           <span className="option-note">
             小于阈值的文件不参与检测，避免大量碎文件拖慢扫描。
           </span>
+        </div>
+
+        <div className="option-group">
+          <span className="option-label">最多展示分组</span>
+          <div className="option-chips">
+            {MAX_GROUPS_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={`option-chip is-compact${
+                  maxGroups === option.value ? " is-active" : ""
+                }`}
+                onClick={() => setMaxGroups(option.value)}
+                disabled={scanning}
+                aria-pressed={maxGroups === option.value}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          <span className="option-note">按可回收空间从大到小保留</span>
         </div>
       </section>
 
@@ -439,8 +541,8 @@ export function DuplicatesPage({
                 <input
                   type="checkbox"
                   checked={
-                    groups.length > 0 &&
-                    groups.every((group) =>
+                    displayGroups.length > 0 &&
+                    displayGroups.every((group) =>
                       group.files
                         .filter((file) => !file.isKeep)
                         .every((file) => selected.has(file.id)),
@@ -457,7 +559,7 @@ export function DuplicatesPage({
             </div>
 
             <div className="dup-groups">
-              {groups.map((group) => {
+              {displayGroups.map((group) => {
                 const selectable = group.files.filter((file) => !file.isKeep);
                 const groupSelected = selectable.filter((file) =>
                   selected.has(file.id),
@@ -488,13 +590,13 @@ export function DuplicatesPage({
                       {group.files.map((file) => {
                         const checked = !file.isKeep && selected.has(file.id);
                         return (
-                          <label
+                          <div
                             className={`dup-file${
                               file.isKeep ? " is-keep" : ""
                             }${checked ? " is-selected" : ""}`}
                             key={file.id}
                           >
-                            <span className="checkbox">
+                            <label className="checkbox">
                               <input
                                 type="checkbox"
                                 checked={file.isKeep || checked}
@@ -507,7 +609,7 @@ export function DuplicatesPage({
                                 }
                               />
                               <span className="box" aria-hidden />
-                            </span>
+                            </label>
                             <span className="dup-main">
                               <span className="dup-name" title={file.name}>
                                 {file.name}
@@ -529,7 +631,20 @@ export function DuplicatesPage({
                             >
                               {file.isKeep ? "保留" : "副本"}
                             </span>
-                          </label>
+                            {file.isKeep ? (
+                              <span className="dup-keep-placeholder" aria-hidden />
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn small ghost dup-keep-btn"
+                                onClick={() => setKeepFile(group.id, file.id)}
+                                disabled={scanning}
+                                title="改为保留这一份，其余副本才可删除"
+                              >
+                                设为保留
+                              </button>
+                            )}
+                          </div>
                         );
                       })}
                     </div>
@@ -537,7 +652,8 @@ export function DuplicatesPage({
                     {group.totalFiles > group.files.length && (
                       <p className="dup-truncated">
                         仅显示前 {group.files.length} 个，组内共{" "}
-                        {formatCount(group.totalFiles)} 个文件。
+                        {formatCount(group.totalFiles)} 个文件；可回收空间按当前显示的副本计算，
+                        未显示的文件需再次扫描或手动确认。
                       </p>
                     )}
                   </div>

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { SpaceNode } from "../types";
 import { formatBytes } from "../lib/format";
 import { layoutTreemap } from "../lib/treemap";
@@ -34,7 +35,12 @@ export function SpaceTreemap({
 }: SpaceTreemapProps) {
   const width = 1000;
   const height = 440;
+  const [zoom, setZoom] = useState(1);
   const cells = layoutTreemap(node.children, width, height);
+
+  useEffect(() => {
+    setZoom(1);
+  }, [node.path]);
 
   if (cells.length === 0) {
     return (
@@ -45,13 +51,42 @@ export function SpaceTreemap({
   }
 
   return (
-    <div className="treemap-wrap">
-      <svg
-        className="treemap"
-        viewBox={`0 0 ${width} ${height}`}
-        role="img"
-        aria-label={`${node.name} 的空间树图`}
-      >
+    <div className="treemap-block">
+      <div className="treemap-toolbar">
+        <span className="treemap-zoom-label">树图缩放 {Math.round(zoom * 100)}%</span>
+        <button
+          type="button"
+          className="btn small ghost"
+          onClick={() => setZoom((value) => Math.max(1, value - 0.5))}
+          disabled={zoom <= 1}
+        >
+          缩小
+        </button>
+        <button
+          type="button"
+          className="btn small ghost"
+          onClick={() => setZoom((value) => Math.min(3, value + 0.5))}
+          disabled={zoom >= 3}
+        >
+          放大
+        </button>
+        <button
+          type="button"
+          className="btn small ghost"
+          onClick={() => setZoom(1)}
+          disabled={zoom === 1}
+        >
+          重置
+        </button>
+      </div>
+      <div className={`treemap-wrap${zoom > 1 ? " is-zoomed" : ""}`}>
+        <svg
+          className="treemap"
+          style={zoom > 1 ? { width: `${zoom * 100}%` } : undefined}
+          viewBox={`0 0 ${width} ${height}`}
+          role="img"
+          aria-label={`${node.name} 的空间树图`}
+        >
         {cells.map((cell, index) => {
           const child = cell.node;
           const color = PALETTE[index % PALETTE.length];
@@ -128,7 +163,8 @@ export function SpaceTreemap({
             </g>
           );
         })}
-      </svg>
+        </svg>
+      </div>
     </div>
   );
 }

@@ -6,8 +6,9 @@
 //! - `.git`、应用包与照片库不展开，只显示聚合大小；
 //! - 目录节点永远不可删除，文件节点是否可删由 `SafetyPolicy` 决定。
 
-use crate::fs_util::{bytes_on_disk, path_size};
+use crate::fs_util::{bytes_on_disk, path_size_with_cancel};
 use crate::safety::{SafetyPolicy, SafetyTier};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -127,14 +128,14 @@ pub fn analyze_space(
         started,
     );
 
-    let mut context = ScanContext {
+    let context = ScanContext {
         policy,
         cancel: cancel.as_ref(),
         stats: stats.as_ref(),
         max_depth,
         max_children,
     };
-    let tree = analyze_dir(&root, 0, &mut context)
+    let tree = analyze_dir(&root, 0, &context)
         .ok_or_else(|| format!("无法读取目录：{}", root.display()))?;
 
     stop_reporter.store(true, Ordering::Relaxed);
@@ -150,6 +151,17 @@ pub fn analyze_space(
     };
 
     Ok(SpaceAnalysis { tree, summary })
+}
+
+/// 只有白名单根已经包含的 iCloud「桌面/文稿」真实路径才被跟随。
+fn icloud_analysis_target(path: &Path, policy: &SafetyPolicy) -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    let target = crate::safety::icloud_user_folder_target(path, &home)?;
+    policy
+        .safe_roots()
+        .iter()
+        .any(|root| root == &target)
+        .then_some(target)
 }
 
 fn resolve_analysis_root(requested: Option<&str>) -> Result<PathBuf, String> {
@@ -187,7 +199,30 @@ fn resolve_analysis_root(requested: Option<&str>) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-fn analyze_dir(path: &Path, depth: usize, context: &mut ScanContext<'_>) -> Option<SpaceNode> {
+/// 目录节点的可删判定：仅 A 类可再生缓存目录（且不是当前分析根）允许整体移入废纸篓。
+fn directory_safety(
+    path: &Path,
+    policy: &SafetyPolicy,
+    leaf: bool,
+    is_analysis_root: bool,
+    cancelled: bool,
+) -> (Option<SafetyTier>, bool, String) {
+    if !cancelled && !is_analysis_root && policy.is_regenerable_child(path) {
+        return (
+            Some(SafetyTier::Safe),
+            true,
+            "可再生缓存目录：可整体移入废纸篓，应用会在需要时重新生成".to_string(),
+        );
+    }
+    let reason = if leaf {
+        "目录未展开：可点击「在此目录重新分析」继续下钻；目录本身不可删除"
+    } else {
+        "目录节点仅支持在 Finder 中定位；请进入目录选择具体文件"
+    };
+    (None, false, reason.to_string())
+}
+
+fn analyze_dir(path: &Path, depth: usize, context: &ScanContext<'_>) -> Option<SpaceNode> {
     if context.cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -202,6 +237,7 @@ fn analyze_dir(path: &Path, depth: usize, context: &mut ScanContext<'_>) -> Opti
     };
 
     let mut children = Vec::new();
+    let mut pending_dirs: Vec<(PathBuf, usize)> = Vec::new();
     let mut total_size: u64 = 0;
     let mut total_files: u64 = 0;
 
@@ -218,19 +254,33 @@ fn analyze_dir(path: &Path, depth: usize, context: &mut ScanContext<'_>) -> Opti
             }
         };
 
-        let file_type = match entry.file_type() {
+        let mut file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(_) => {
                 context.stats.skipped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
         };
+        let mut child_path = entry.path();
         if file_type.is_symlink() {
-            context.stats.skipped.fetch_add(1, Ordering::Relaxed);
-            continue;
+            // 仅跟随白名单根已授权的 iCloud「桌面与文稿」标准符号链接；
+            // 其他符号链接保持只读跳过，避免越界。
+            let Some(target) = icloud_analysis_target(&child_path, context.policy) else {
+                context.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let Ok(target_metadata) = fs::metadata(&target) else {
+                context.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            if !target_metadata.is_dir() {
+                context.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            file_type = target_metadata.file_type();
+            child_path = target;
         }
 
-        let child_path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
 
         if file_type.is_file() {
@@ -258,8 +308,9 @@ fn analyze_dir(path: &Path, depth: usize, context: &mut ScanContext<'_>) -> Opti
 
         let leaf = depth >= context.max_depth || is_package_dir(&name) || name == ".git";
         if leaf {
-            let size = path_size(&child_path);
-            let leaf_modified = entry.metadata().ok();
+            let size = path_size_with_cancel(&child_path, context.cancel);
+            let cancelled = context.cancel.load(Ordering::Relaxed);
+            let leaf_modified = fs::symlink_metadata(&child_path).ok();
             context.stats.files.fetch_add(size.files, Ordering::Relaxed);
             context.stats.bytes.fetch_add(size.bytes, Ordering::Relaxed);
             context
@@ -269,6 +320,12 @@ fn analyze_dir(path: &Path, depth: usize, context: &mut ScanContext<'_>) -> Opti
 
             total_size = total_size.saturating_add(size.bytes);
             total_files = total_files.saturating_add(size.files);
+            if cancelled {
+                // 取消时不再把统计到一半的目录作为完整节点展示。
+                break;
+            }
+            let (safety_tier, deletable, reason) =
+                directory_safety(&child_path, context.policy, true, false, cancelled);
             children.push(SpaceNode {
                 id: child_path.to_string_lossy().into_owned(),
                 path: child_path.to_string_lossy().into_owned(),
@@ -276,10 +333,9 @@ fn analyze_dir(path: &Path, depth: usize, context: &mut ScanContext<'_>) -> Opti
                 size: size.bytes,
                 file_count: size.files,
                 is_dir: true,
-                safety_tier: None,
-                deletable: false,
-                reason: "目录未展开：可点击「在此目录重新分析」继续下钻；目录本身不可删除"
-                    .to_string(),
+                safety_tier,
+                deletable,
+                reason,
                 modified_ms: leaf_modified.as_ref().and_then(modified_ms),
                 hidden_children: 0,
                 is_synthetic: false,
@@ -288,15 +344,32 @@ fn analyze_dir(path: &Path, depth: usize, context: &mut ScanContext<'_>) -> Opti
             continue;
         }
 
-        let Some(node) = analyze_dir(&child_path, depth + 1, context) else {
-            if context.cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            continue;
-        };
-        total_size = total_size.saturating_add(node.size);
-        total_files = total_files.saturating_add(node.file_count);
-        children.push(node);
+        pending_dirs.push((child_path, depth + 1));
+    }
+
+    if depth == 0 && pending_dirs.len() > 1 && !context.cancel.load(Ordering::Relaxed) {
+        // 顶层子目录并行遍历；统计使用原子累加，结果顺序在最后统一排序。
+        let nodes: Vec<Option<SpaceNode>> = pending_dirs
+            .par_iter()
+            .map(|(child_path, child_depth)| analyze_dir(child_path, *child_depth, context))
+            .collect();
+        for node in nodes.into_iter().flatten() {
+            total_size = total_size.saturating_add(node.size);
+            total_files = total_files.saturating_add(node.file_count);
+            children.push(node);
+        }
+    } else {
+        for (child_path, child_depth) in pending_dirs {
+            let Some(node) = analyze_dir(&child_path, child_depth, context) else {
+                if context.cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                continue;
+            };
+            total_size = total_size.saturating_add(node.size);
+            total_files = total_files.saturating_add(node.file_count);
+            children.push(node);
+        }
     }
 
     children.sort_by(|left, right| {
@@ -329,6 +402,14 @@ fn analyze_dir(path: &Path, depth: usize, context: &mut ScanContext<'_>) -> Opti
         });
     }
 
+    let (dir_tier, dir_deletable, dir_reason) = directory_safety(
+        path,
+        context.policy,
+        false,
+        depth == 0,
+        context.cancel.load(Ordering::Relaxed),
+    );
+
     Some(SpaceNode {
         id: path.to_string_lossy().into_owned(),
         path: path.to_string_lossy().into_owned(),
@@ -336,9 +417,9 @@ fn analyze_dir(path: &Path, depth: usize, context: &mut ScanContext<'_>) -> Opti
         size: total_size,
         file_count: total_files,
         is_dir: true,
-        safety_tier: None,
-        deletable: false,
-        reason: "目录节点仅支持在 Finder 中定位；请进入目录选择具体文件".to_string(),
+        safety_tier: dir_tier,
+        deletable: dir_deletable,
+        reason: dir_reason,
         modified_ms: modified_ms(&metadata),
         hidden_children,
         is_synthetic: false,
@@ -471,8 +552,8 @@ mod tests {
         let policy = SafetyPolicy::new(vec![root.to_path_buf()], vec![]);
         let cancel = AtomicBool::new(false);
         let stats = ScanStats::default();
-        let mut context = test_context(&policy, &cancel, &stats, 18);
-        let tree = analyze_dir(root, 0, &mut context).unwrap();
+        let context = test_context(&policy, &cancel, &stats, 18);
+        let tree = analyze_dir(root, 0, &context).unwrap();
 
         assert!(tree.size >= 28 * 1024);
         assert!(tree.file_count >= 3);
@@ -499,11 +580,63 @@ mod tests {
         let policy = SafetyPolicy::new(vec![root.to_path_buf()], vec![]);
         let cancel = AtomicBool::new(false);
         let stats = ScanStats::default();
-        let mut context = test_context(&policy, &cancel, &stats, 2);
-        let tree = analyze_dir(root, 0, &mut context).unwrap();
+        let context = test_context(&policy, &cancel, &stats, 2);
+        let tree = analyze_dir(root, 0, &context).unwrap();
 
         assert_eq!(tree.hidden_children, 3);
         assert!(tree.children.iter().any(|child| child.is_synthetic));
+    }
+
+    #[test]
+    fn parallel_root_children_are_aggregated() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path();
+        for dir in 0..3 {
+            for file in 0..4 {
+                write_file(&root.join(format!("dir-{dir}/file-{file}.bin")), 4096);
+            }
+        }
+
+        let policy = SafetyPolicy::new(vec![root.to_path_buf()], vec![]);
+        let cancel = AtomicBool::new(false);
+        let stats = ScanStats::default();
+        let context = test_context(&policy, &cancel, &stats, 18);
+        let tree = analyze_dir(root, 0, &context).unwrap();
+
+        assert_eq!(tree.children.len(), 3);
+        assert_eq!(tree.file_count, 12);
+        assert!(tree.children.iter().all(|child| child.file_count == 4));
+    }
+
+    #[test]
+    fn leaf_directory_inside_regenerable_cache_is_deletable() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cache_root = temp.path().join("Library/Caches");
+        let child = cache_root.join("AppCache");
+        write_file(&child.join("blob.bin"), 8192);
+        write_file(&cache_root.join("plain.bin"), 1024);
+
+        let policy = SafetyPolicy::with_regenerable_roots(
+            vec![cache_root.clone()],
+            vec![],
+            vec![cache_root.clone()],
+        );
+        let cancel = AtomicBool::new(false);
+        let stats = ScanStats::default();
+        let context = ScanContext {
+            policy: &policy,
+            cancel: &cancel,
+            stats: &stats,
+            max_depth: 1,
+            max_children: 18,
+        };
+        let tree = analyze_dir(&cache_root, 0, &context).unwrap();
+
+        assert!(!tree.deletable);
+        let app_cache = find(&tree, "AppCache").unwrap();
+        assert!(app_cache.is_dir);
+        assert!(app_cache.deletable);
+        assert_eq!(app_cache.safety_tier, Some(SafetyTier::Safe));
     }
 
     #[test]
@@ -514,9 +647,9 @@ mod tests {
         let policy = SafetyPolicy::new(vec![temp.path().to_path_buf()], vec![]);
         let cancel = AtomicBool::new(true);
         let stats = ScanStats::default();
-        let mut context = test_context(&policy, &cancel, &stats, 18);
+        let context = test_context(&policy, &cancel, &stats, 18);
 
-        assert!(analyze_dir(temp.path(), 0, &mut context).is_none());
+        assert!(analyze_dir(temp.path(), 0, &context).is_none());
     }
 
     #[test]

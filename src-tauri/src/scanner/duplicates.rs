@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::ipc::Channel;
 use walkdir::WalkDir;
 
-use super::rules::should_descend;
+use super::rules::{resolve_scan_roots, should_descend, SkippedRoot};
 
 const MB: u64 = 1024 * 1024;
 const DEFAULT_MIN_SIZE: u64 = MB;
@@ -63,6 +63,7 @@ pub struct DuplicateGroup {
 #[serde(rename_all = "camelCase")]
 pub struct DuplicateScanSummary {
     pub roots: Vec<String>,
+    pub skipped_roots: Vec<SkippedRoot>,
     pub files_scanned: u64,
     pub bytes_scanned: u64,
     pub files_hashed: u64,
@@ -130,7 +131,7 @@ pub fn scan_duplicates(
     options: &DuplicateScanOptions,
 ) -> Result<DuplicateScanSummary, String> {
     let started = Instant::now();
-    let roots = resolve_roots(options.roots.as_deref())?;
+    let (roots, skipped_roots) = resolve_roots(options.roots.as_deref())?;
     let min_size = options.min_size_bytes.unwrap_or(DEFAULT_MIN_SIZE).max(1);
     let max_groups = options
         .max_groups
@@ -168,6 +169,7 @@ pub fn scan_duplicates(
     let reclaimable_bytes = groups.iter().map(|group| group.wasted_bytes).sum();
     let summary = DuplicateScanSummary {
         roots: root_strings,
+        skipped_roots,
         files_scanned: stats.files_scanned.load(Ordering::Relaxed),
         bytes_scanned: stats.bytes_scanned.load(Ordering::Relaxed),
         files_hashed: stats.files_hashed.load(Ordering::Relaxed),
@@ -331,6 +333,11 @@ fn find_duplicate_groups(
                     continue;
                 }
             };
+            // iCloud 未下载的占位文件：读取会触发整个文件从云端下载，重复扫描不应有这种副作用。
+            if is_cloud_placeholder(&metadata) {
+                stats.skipped_entries.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let size = metadata.len();
             stats.files_scanned.fetch_add(1, Ordering::Relaxed);
             stats.bytes_scanned.fetch_add(size, Ordering::Relaxed);
@@ -451,10 +458,13 @@ fn build_groups(
                 })
                 .collect();
 
+            let shown_selectable = shown.len().saturating_sub(1);
             DuplicateGroup {
                 id: format!("{hash}-{size}"),
                 size,
-                wasted_bytes: size.saturating_mul(total_files.saturating_sub(1) as u64),
+                // 只统计当前实际展示、可勾选的副本，避免 UI 显示的可回收空间
+                // 包含被截断隐藏、无法选择的文件。
+                wasted_bytes: size.saturating_mul(shown_selectable as u64),
                 total_files,
                 files: shown,
             }
@@ -527,42 +537,22 @@ fn file_size(path: &Path) -> Result<u64, String> {
         .map_err(|error| format!("无法读取文件大小 {}：{error}", path.display()))
 }
 
-fn resolve_roots(requested: Option<&[String]>) -> Result<Vec<PathBuf>, String> {
+fn resolve_roots(requested: Option<&[String]>) -> Result<(Vec<PathBuf>, Vec<SkippedRoot>), String> {
     let home = dirs::home_dir().ok_or_else(|| "无法定位当前用户主目录".to_string())?;
-    let names: Vec<String> = match requested {
-        Some(names) if !names.is_empty() => names.to_vec(),
-        Some(_) => return Err("请至少选择一个扫描目录".to_string()),
-        None => ROOT_NAMES.iter().map(|name| name.to_string()).collect(),
-    };
+    resolve_scan_roots(&home, requested, &ROOT_NAMES, true)
+}
 
-    for name in &names {
-        if !ROOT_NAMES.contains(&name.as_str()) {
-            return Err(format!("只支持默认用户目录，收到未知目录：{name}"));
-        }
-    }
+/// macOS 上 iCloud Drive 未下载文件的 `UF_DATALESS` 标志。
+#[cfg(target_os = "macos")]
+fn is_cloud_placeholder(metadata: &std::fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const UF_DATALESS: u32 = 0x4000_0000;
+    metadata.st_flags() & UF_DATALESS != 0
+}
 
-    let mut roots = Vec::new();
-    for name in names {
-        let path = home.join(&name);
-        let Ok(metadata) = path.symlink_metadata() else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            continue;
-        }
-        let Ok(canonical) = path.canonicalize() else {
-            continue;
-        };
-        if !roots.contains(&canonical) {
-            roots.push(canonical);
-        }
-    }
-
-    if roots.is_empty() {
-        Err("所选目录不存在或不可读取".to_string())
-    } else {
-        Ok(roots)
-    }
+#[cfg(not(target_os = "macos"))]
+fn is_cloud_placeholder(_metadata: &std::fs::Metadata) -> bool {
+    false
 }
 
 fn spawn_reporter(

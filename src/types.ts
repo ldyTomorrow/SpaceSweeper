@@ -31,6 +31,7 @@ export type ScanEvent =
       skippedEntries: number;
       deniedEntries: number;
       durationMs: number;
+      cancelled?: boolean;
     };
 
 export interface ScanSummary {
@@ -41,6 +42,30 @@ export interface ScanSummary {
   skippedEntries: number;
   deniedEntries: number;
   durationMs: number;
+  cancelled?: boolean;
+}
+
+export interface ActiveScan {
+  scanId: string;
+  label: string;
+  startedAtMs: number;
+}
+
+export interface DiskOverview {
+  volumeName: string;
+  mountPath: string;
+  totalBytes: number;
+  availableBytes: number;
+  usedBytes: number;
+  trashPath: string;
+  trashBytes: number;
+  trashItemCount: number;
+}
+
+export interface AuditEntry {
+  timestampMs: number;
+  action: string;
+  path: string;
 }
 
 export interface RemovedEntry {
@@ -78,8 +103,14 @@ export interface LargeFileItem {
   reason: string;
 }
 
+export interface SkippedRoot {
+  name: string;
+  reason: string;
+}
+
 export interface LargeScanSummary {
   roots: string[];
+  skippedRoots: SkippedRoot[];
   filesScanned: number;
   bytesScanned: number;
   skippedEntries: number;
@@ -185,6 +216,7 @@ export interface DuplicateGroup {
 
 export interface DuplicateScanSummary {
   roots: string[];
+  skippedRoots: SkippedRoot[];
   filesScanned: number;
   bytesScanned: number;
   filesHashed: number;
@@ -224,6 +256,7 @@ export interface InstalledApp {
   id: string;
   path: string;
   name: string;
+  localizedName: string | null;
   bundleId: string | null;
   version: string | null;
   size: number;
@@ -231,6 +264,11 @@ export interface InstalledApp {
   isSystem: boolean;
   deletable: boolean;
   reason: string;
+}
+
+export interface AppIconData {
+  path: string;
+  dataUrl: string;
 }
 
 export interface AppResidual {

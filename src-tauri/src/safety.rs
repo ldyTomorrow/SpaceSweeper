@@ -69,17 +69,64 @@ impl fmt::Display for RejectReason {
 
 impl std::error::Error for RejectReason {}
 
+/// iCloud Drive「桌面与文稿」开启时，`~/Desktop`、`~/Documents` 会变成指向
+/// `~/Library/Mobile Documents/com~apple~CloudDocs/{Desktop,Documents}` 的符号链接。
+pub(crate) const ICLOUD_DRIVE_RELATIVE: &str = "Library/Mobile Documents/com~apple~CloudDocs";
+
 #[derive(Debug, Clone)]
 pub struct SafetyPolicy {
     safe_roots: Vec<PathBuf>,
     ask_roots: Vec<PathBuf>,
+    /// A 类可再生缓存根：内部即使出现 `.git`（例如 Xcode DerivedData 里的
+    /// SwiftPM checkout）也不视为用户版本库资产，允许整体回收。
+    regenerable_roots: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct MatchedRoot {
+    tier: SafetyTier,
+    root: PathBuf,
+    /// 是否属于可再生缓存（跳过 .git 保护）。包含 A 类白名单根与沙盒容器内的缓存子目录。
+    regenerable: bool,
 }
 
 impl SafetyPolicy {
+    #[cfg(test)]
     pub fn new(safe_roots: Vec<PathBuf>, ask_roots: Vec<PathBuf>) -> Self {
+        Self::with_regenerable_roots(safe_roots, ask_roots, Vec::new())
+    }
+
+    pub fn with_regenerable_roots(
+        safe_roots: Vec<PathBuf>,
+        ask_roots: Vec<PathBuf>,
+        regenerable_roots: Vec<PathBuf>,
+    ) -> Self {
+        Self::with_regenerable_roots_in_home(safe_roots, ask_roots, regenerable_roots, None)
+    }
+
+    fn with_regenerable_roots_in_home(
+        safe_roots: Vec<PathBuf>,
+        ask_roots: Vec<PathBuf>,
+        regenerable_roots: Vec<PathBuf>,
+        home: Option<&Path>,
+    ) -> Self {
+        let resolve = |root: PathBuf| -> Option<PathBuf> {
+            match home {
+                Some(home) => resolve_root_with_home(&root, Some(home)),
+                None => resolve_root(root),
+            }
+        };
+        let safe_roots: Vec<PathBuf> = safe_roots.into_iter().filter_map(resolve).collect();
+        let ask_roots: Vec<PathBuf> = ask_roots.into_iter().filter_map(resolve).collect();
+        let regenerable_roots = regenerable_roots
+            .into_iter()
+            .filter_map(resolve)
+            .filter(|root| safe_roots.contains(root))
+            .collect();
         Self {
-            safe_roots: safe_roots.into_iter().filter_map(resolve_root).collect(),
-            ask_roots: ask_roots.into_iter().filter_map(resolve_root).collect(),
+            safe_roots,
+            ask_roots,
+            regenerable_roots,
         }
     }
 
@@ -104,11 +151,22 @@ impl SafetyPolicy {
     ///
     /// 只列出"可再生垃圾"和"用户主动选定要清理的个人目录"。
     /// `~/Library/Application Support`、`~/Library/Containers` 等包含个人数据的目录
-    /// 不在此列（MobileSync 备份是唯一经 ask 档单独授权的例外）。
+    /// 不在此列（MobileSync 备份、沙盒容器内的缓存子目录等经 ask 档单独授权）。
     pub fn macos_default() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
 
-        let safe_roots = vec![
+        // ---- A 类：可再生垃圾 ----
+        let mut regenerable_roots = vec![
+            home.join("Library/Caches"),
+            home.join("Library/Logs"),
+            home.join("Library/Developer/Xcode/DerivedData"),
+            home.join("Library/Developer/CoreSimulator/Caches"),
+            home.join(".npm"),
+            home.join(".gradle/caches"),
+            home.join(".cache/pip"),
+            home.join(".cargo/registry/cache"),
+        ];
+        let mut safe_roots = vec![
             // ---- A 类：可再生垃圾 ----
             home.join("Library/Caches"),
             home.join("Library/Logs"),
@@ -126,9 +184,20 @@ impl SafetyPolicy {
             home.join("Movies"),
         ];
 
+        // 用户临时目录：仅接受系统标准的 /var/folders/... 位置，避免 TMPDIR 被改写后误放行任意路径。
+        if let Some(temp_root) = system_temp_root() {
+            regenerable_roots.push(temp_root.clone());
+            safe_roots.push(temp_root);
+        }
+
         let ask_roots = vec![
             // 设备符号：删除后需要重新连接设备才能再生，部分旧系统版本无法再生。
             home.join("Library/Developer/Xcode/iOS DeviceSupport"),
+            // Xcode 归档包：删除后无法恢复，通常仍可从源码重新归档。
+            home.join("Library/Developer/Xcode/Archives"),
+            // 应用 HTTP 存储与 WebKit 数据：删除后应用可能重新登录或重新缓存。
+            home.join("Library/HTTPStorages"),
+            home.join("Library/WebKit"),
             // Docker.raw：删除等于丢失全部容器、镜像与卷。
             home.join("Library/Containers/com.docker.docker"),
             // 模拟器设备状态。
@@ -140,11 +209,31 @@ impl SafetyPolicy {
             home.join("Library/Application Support/MobileSync/Backup"),
         ];
 
-        Self::new(safe_roots, ask_roots)
+        Self::with_regenerable_roots(safe_roots, ask_roots, regenerable_roots)
     }
 
     /// 返回路径所属档位；被拒绝时给出可展示的中文原因。
     pub fn classify(&self, path: &Path) -> Result<SafetyTier, RejectReason> {
+        self.classify_match(path).map(|matched| matched.tier)
+    }
+
+    /// 路径是否位于 A 类可再生缓存根内（且不是根目录本身），用于空间分析判断目录能否整体回收。
+    pub fn is_regenerable_child(&self, path: &Path) -> bool {
+        let Ok(matched) = self.classify_match(path) else {
+            return false;
+        };
+        let canonical = path.canonicalize().unwrap_or_default();
+        matched.regenerable && canonical != matched.root
+    }
+
+    fn matched_root_is_regenerable(&self, root: &Path) -> bool {
+        self.regenerable_roots
+            .iter()
+            .any(|candidate| candidate == root)
+    }
+
+    /// 分类并返回命中的白名单根，供删除守卫把 Git 祖先检查限制在该根以内。
+    fn classify_match(&self, path: &Path) -> Result<MatchedRoot, RejectReason> {
         check_lexical(path)?;
 
         // symlink_metadata 不跟随目标本身，用于识别"待删对象是链接"。
@@ -163,6 +252,18 @@ impl SafetyPolicy {
             return Err(RejectReason::ForbiddenLocation);
         }
 
+        // 沙盒应用容器：只允许清理容器内的缓存子目录（Data/Library/Caches、Library/Caches），
+        // 不开放容器根，避免把聊天记录、设置和文档一起放进白名单。
+        if let Some(home) = dirs::home_dir() {
+            if let Some(cache_root) = container_cache_root(&canonical, &home) {
+                return Ok(MatchedRoot {
+                    tier: SafetyTier::Ask,
+                    root: cache_root,
+                    regenerable: true,
+                });
+            }
+        }
+
         let mut root_hit = false;
 
         // safe 优先：即使 ask 根目录将来嵌套在 safe 根目录内，也不会被误判为 ask。
@@ -170,7 +271,11 @@ impl SafetyPolicy {
             if canonical.as_path() == root.as_path() {
                 root_hit = true;
             } else if canonical.starts_with(root) {
-                return Ok(SafetyTier::Safe);
+                return Ok(MatchedRoot {
+                    tier: SafetyTier::Safe,
+                    root: root.clone(),
+                    regenerable: self.matched_root_is_regenerable(root),
+                });
             }
         }
 
@@ -178,7 +283,11 @@ impl SafetyPolicy {
             if canonical.as_path() == root.as_path() {
                 root_hit = true;
             } else if canonical.starts_with(root) {
-                return Ok(SafetyTier::Ask);
+                return Ok(MatchedRoot {
+                    tier: SafetyTier::Ask,
+                    root: root.clone(),
+                    regenerable: false,
+                });
             }
         }
 
@@ -191,28 +300,36 @@ impl SafetyPolicy {
 
     /// 删除前的最终闸门。ask 档必须由调用方显式传入 `allow_ask`。
     ///
-    /// 这里比 `classify` 多做一次"目录内是否含版本库"的递归检查：
-    /// 扫描阶段允许展示 `~/Documents/projects`，但若其中任何一层存在 `.git`，
-    /// 删除整个目录就会连带毁掉源代码版本库，因此必须拒绝。
-    /// 该检查只在真正删除时执行，不影响扫描性能。
+    /// 这里比 `classify` 多做一次版本库检查（仅针对非可再生的用户目录）：
+    /// - 祖先检查使用 canonical 路径，且只向上查到命中的白名单根，
+    ///   防止符号链接父目录绕过，也防止 `$HOME/.git` 误伤所有缓存删除；
+    /// - 若待删目录内部含 `.git`，整项拒绝，避免连带毁掉源代码版本库；
+    /// - A 类可再生缓存根（DerivedData、CoreSimulator 等）内部 `.git` 是构建产物，
+    ///   直接豁免，否则最该清理的缓存反而删不掉。
     pub fn validate_for_deletion(
         &self,
         path: &Path,
         allow_ask: bool,
     ) -> Result<SafetyTier, RejectReason> {
-        let tier = self.classify(path)?;
-        if tier == SafetyTier::Ask && !allow_ask {
+        let matched = self.classify_match(path)?;
+        if matched.tier == SafetyTier::Ask && !allow_ask {
             return Err(RejectReason::AskNotConfirmed);
         }
+
+        if matched.regenerable {
+            return Ok(matched.tier);
+        }
+
+        let canonical = path.canonicalize().map_err(|_| RejectReason::Missing)?;
         // 文件可能位于某个仓库的工作树内，路径本身不含 `.git` 组件；
-        // 向上检查祖先目录，确保仓库里的任何文件都不会被删除。
-        if is_inside_git_worktree(path) {
+        // 向上检查祖先目录（到白名单根为止），确保仓库里的任何文件都不会被删除。
+        if is_inside_git_worktree_under(&canonical, &matched.root) {
             return Err(RejectReason::GitRepository);
         }
-        if path.is_dir() && contains_git_repository(path) {
+        if canonical.is_dir() && contains_git_repository(&canonical) {
             return Err(RejectReason::GitRepository);
         }
-        Ok(tier)
+        Ok(matched.tier)
     }
 
     /// 卸载器专用：只允许 `/Applications` 或 `~/Applications` 下的 `.app` 包。
@@ -351,15 +468,12 @@ fn validate_app_residual_in(
     if has_git_component(&canonical) {
         return Err(RejectReason::GitRepository);
     }
-    if is_inside_git_worktree(&canonical) {
-        return Err(RejectReason::GitRepository);
-    }
 
     let Some(name) = canonical.file_name().map(|name| name.to_string_lossy()) else {
         return Err(RejectReason::NotAppResidual);
     };
 
-    let mut matched: Option<SafetyTier> = None;
+    let mut matched: Option<(SafetyTier, PathBuf, bool)> = None;
     let mut matched_depth = 0;
 
     for (relative, tier) in APP_RESIDUAL_ROOTS {
@@ -375,12 +489,23 @@ fn validate_app_residual_in(
         }
         let depth = root.components().count();
         if depth >= matched_depth {
-            matched = Some(*tier);
+            let regenerable = matches!(
+                *relative,
+                "Library/Caches"
+                    | "Library/Logs"
+                    | "Library/HTTPStorages"
+                    | "Library/WebKit"
+                    | "Library/Cookies"
+            );
+            matched = Some((*tier, root, regenerable));
             matched_depth = depth;
         }
     }
 
-    let tier = matched.ok_or(RejectReason::NotAppResidual)?;
+    let (tier, matched_root, regenerable) = matched.ok_or(RejectReason::NotAppResidual)?;
+    if !regenerable && is_inside_git_worktree_under(&canonical, &matched_root) {
+        return Err(RejectReason::GitRepository);
+    }
     if tier == SafetyTier::Ask && !allow_ask {
         return Err(RejectReason::AskNotConfirmed);
     }
@@ -509,25 +634,155 @@ fn validate_session_root(
     Err("只允许授权主目录或外接卷内的目录".to_string())
 }
 
-fn resolve_root(root: PathBuf) -> Option<PathBuf> {
-    // 白名单根本身是符号链接时直接丢弃：否则 `~/Library/Caches -> ~/Library/Application Support`
-    // 这类链接会把一个"绝不触碰"目录变成可删除区域。
-    if root
+/// 解析用户标准目录（Downloads / Desktop / Documents / Movies）。
+///
+/// 正常情况下目录必须是真实目录；唯一的例外是 macOS iCloud Drive「桌面与文稿」同步：
+/// 此时 `~/Desktop`、`~/Documents` 会是指向 iCloud 容器标准路径的符号链接。
+/// 只有解析结果精确等于该标准路径时才允许跟随，其他任何符号链接一律拒绝并返回原因。
+pub fn resolve_user_folder(home: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = home.join(name);
+    let metadata = path
         .symlink_metadata()
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false)
-    {
+        .map_err(|_| format!("~/{name} 不存在或无权访问"))?;
+
+    if metadata.file_type().is_symlink() {
+        if let Some(target) = icloud_user_folder_target(&path, home) {
+            return Ok(target);
+        }
+        return Err(format!(
+            "~/{name} 是指向其他位置的符号链接，出于安全考虑不跟随"
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(format!("~/{name} 不是目录"));
+    }
+
+    path.canonicalize()
+        .map_err(|_| format!("无法解析 ~/{name}"))
+}
+
+/// 仅当 `path` 是主目录下的 Desktop/Documents 且指向 iCloud Drive 对应标准目录时返回真实路径。
+pub(crate) fn icloud_user_folder_target(path: &Path, home: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    if name != "Desktop" && name != "Documents" {
+        return None;
+    }
+    let home_canonical = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let parent = path.parent()?;
+    if parent != home && parent != home_canonical {
         return None;
     }
 
-    // 根目录可能尚未创建（例如未安装 Docker）。此时保留原路径；
-    // 目标若存在，其 canonical 路径不可能落在一个不存在的根目录下，因此仍然是安全的。
-    let resolved = root.canonicalize().unwrap_or(root);
+    let canonical = path.canonicalize().ok()?;
+    let expected = home_canonical
+        .join(ICLOUD_DRIVE_RELATIVE)
+        .join(name)
+        .canonicalize()
+        .ok()?;
+    (canonical == expected).then_some(canonical)
+}
+
+fn resolve_root(root: PathBuf) -> Option<PathBuf> {
+    resolve_root_with_home(&root, dirs::home_dir().as_deref())
+}
+
+/// 系统用户临时目录（macOS 为 `/private/var/folders/.../T`）。
+/// 仅接受标准位置，防止 TMPDIR 环境变量被改写后把任意目录带进白名单。
+pub fn system_temp_root() -> Option<PathBuf> {
+    let canonical = std::env::temp_dir().canonicalize().ok()?;
+    let standard =
+        canonical.starts_with("/private/var/folders") || canonical.starts_with("/var/folders");
+    if !standard || is_forbidden_location(&canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// 识别沙盒应用容器内的缓存子目录：
+/// - `~/Library/Containers/<bundle-id>/Data/Library/Caches`
+/// - `~/Library/Group Containers/<group-id>/Library/Caches`
+///
+/// 只返回缓存目录本身（及其子路径）；容器根与 Data 根永远不在此列。
+fn container_cache_root(canonical: &Path, home: &Path) -> Option<PathBuf> {
+    let home_canonical = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+
+    let containers = home_canonical.join("Library/Containers");
+    if let Ok(relative) = canonical.strip_prefix(&containers) {
+        let components: Vec<_> = relative.components().collect();
+        if components.len() >= 4 {
+            if let (
+                Component::Normal(bundle),
+                Component::Normal(data),
+                Component::Normal(library),
+                Component::Normal(caches),
+            ) = (components[0], components[1], components[2], components[3])
+            {
+                if data == "Data" && library == "Library" && caches == "Caches" {
+                    let root = containers
+                        .join(bundle)
+                        .join("Data")
+                        .join("Library")
+                        .join("Caches");
+                    let resolved = root.canonicalize().ok()?;
+                    if resolved != root || !canonical.starts_with(&root) {
+                        return None;
+                    }
+                    return Some(root);
+                }
+            }
+        }
+        return None;
+    }
+
+    let groups = home_canonical.join("Library/Group Containers");
+    if let Ok(relative) = canonical.strip_prefix(&groups) {
+        let components: Vec<_> = relative.components().collect();
+        if components.len() >= 3 {
+            if let (
+                Component::Normal(group),
+                Component::Normal(library),
+                Component::Normal(caches),
+            ) = (components[0], components[1], components[2])
+            {
+                if library == "Library" && caches == "Caches" {
+                    let root = groups.join(group).join("Library").join("Caches");
+                    let resolved = root.canonicalize().ok()?;
+                    if resolved != root || !canonical.starts_with(&root) {
+                        return None;
+                    }
+                    return Some(root);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_root_with_home(root: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let metadata = root.symlink_metadata().ok();
+    let is_symlink = metadata
+        .as_ref()
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+
+    // 白名单根本身是符号链接时默认丢弃：否则 `~/Library/Caches -> ~/Library/Application Support`
+    // 这类链接会把一个"绝不触碰"目录变成可删除区域。
+    // 唯一允许的是 iCloud「桌面与文稿」标准链接，且必须精确命中 iCloud 容器路径。
+    let resolved = if is_symlink {
+        icloud_user_folder_target(root, home?)?
+    } else {
+        // 根目录可能尚未创建（例如未安装 Docker）。此时保留原路径；
+        // 目标若存在，其 canonical 路径不可能落在一个不存在的根目录下，因此仍然是安全的。
+        root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+    };
+
+    let home_canonical =
+        home.map(|home| home.canonicalize().unwrap_or_else(|_| home.to_path_buf()));
 
     // 防二次绕过：链接解析后不能是文件系统根、用户主目录或系统保护目录。
     if resolved.as_path() == Path::new("/")
         || is_forbidden_location(&resolved)
-        || dirs::home_dir()
+        || home_canonical
             .map(|home| resolved.as_path() == home.as_path())
             .unwrap_or(false)
     {
@@ -564,12 +819,31 @@ fn has_git_component(path: &Path) -> bool {
 }
 
 /// 删除目录前递归检查是否包含 `.git`。不跟随符号链接，避免被链接带到安全守卫之外。
+///
+/// 为避免在 `node_modules` / `target` 等构建产物里做无意义的深挖，这些目录只检查
+/// 目录本身的名称，不再进入其内部；用户源代码仓库不会被放在这些目录里。
 fn contains_git_repository(root: &Path) -> bool {
-    for entry in walkdir::WalkDir::new(root)
+    const SKIP_DIRS: &[&str] = &[
+        "node_modules",
+        "target",
+        "build",
+        "dist",
+        "pods",
+        "deriveddata",
+    ];
+
+    let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_map(Result::ok)
-    {
+        .filter_entry(|entry| {
+            if entry.depth() == 0 || !entry.file_type().is_dir() {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !SKIP_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip))
+        });
+
+    for entry in walker.filter_map(Result::ok) {
         // `.git` 可能是目录，也可能是 worktree / submodule 的 `gitdir:` 文件，两者都要保护。
         if is_git_name(entry.file_name()) {
             return true;
@@ -578,13 +852,18 @@ fn contains_git_repository(root: &Path) -> bool {
     false
 }
 
-/// 从待删路径向上检查祖先目录是否为 Git 工作树根。
-/// 这样即使前端只提交了仓库内的单个文件，也会在删除前被拒绝。
-fn is_inside_git_worktree(path: &Path) -> bool {
+/// 从待删路径向上检查祖先目录是否为 Git 工作树根，**只在命中的白名单根以内检查**。
+///
+/// 使用 canonical 路径调用，避免 `~/Documents/link -> repo/sub` 这类父级符号链接绕过；
+/// 检查在 `root` 处停止（包含 root 自身的 `.git`），避免 `$HOME/.git` 误伤所有缓存删除。
+fn is_inside_git_worktree_under(path: &Path, root: &Path) -> bool {
     let mut current = path.parent();
     while let Some(dir) = current {
         if dir.join(".git").symlink_metadata().is_ok() {
             return true;
+        }
+        if dir == root || !dir.starts_with(root) {
+            break;
         }
         current = dir.parent();
     }
@@ -1030,6 +1309,145 @@ mod tests {
                 &home
             ),
             Err(RejectReason::NotAppResidual)
+        );
+    }
+
+    #[test]
+    fn deletion_rejects_symlinked_parent_inside_git_worktree() {
+        let temp = TempDir::new().unwrap();
+        let docs = temp.path().join("Documents");
+        let repo = docs.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let file = repo.join("sub/large.bin");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, vec![0u8; 1024]).unwrap();
+
+        let link = docs.join("link");
+        symlink(repo.join("sub"), &link).unwrap();
+
+        let policy = SafetyPolicy::new(vec![docs.clone()], vec![]);
+        let via_link = link.join("large.bin");
+        // 路径本身通过白名单（canonical 在 Documents 内），但祖先检查必须解析到仓库内并拒绝。
+        assert_eq!(policy.classify(&via_link), Ok(SafetyTier::Safe));
+        assert_eq!(
+            policy.validate_for_deletion(&via_link, false),
+            Err(RejectReason::GitRepository)
+        );
+    }
+
+    #[test]
+    fn home_git_does_not_block_cache_root_deletion() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        let caches = home.join("Library/Caches");
+        fs::create_dir_all(home.join(".git")).unwrap();
+        let file = caches.join("app/cache.bin");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"cache").unwrap();
+
+        let policy = SafetyPolicy::new(vec![caches], vec![]);
+        assert_eq!(
+            policy.validate_for_deletion(&file, false),
+            Ok(SafetyTier::Safe)
+        );
+    }
+
+    #[test]
+    fn container_cache_paths_are_limited_to_caches_subdirectories() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let app_cache = home.join("Library/Containers/com.example.app/Data/Library/Caches");
+        fs::create_dir_all(app_cache.join("nested")).unwrap();
+        fs::write(app_cache.join("nested/blob.bin"), b"x").unwrap();
+        let group_cache = home.join("Library/Group Containers/TEAM.group.example/Library/Caches");
+        fs::create_dir_all(&group_cache).unwrap();
+        let data_root = home.join("Library/Containers/com.example.app/Data");
+        fs::create_dir_all(&data_root).unwrap();
+        let container_root = home.join("Library/Containers/com.example.app");
+
+        let app_cache = app_cache.canonicalize().unwrap();
+        let file = app_cache.join("nested/blob.bin");
+        let group_cache = group_cache.canonicalize().unwrap();
+        assert_eq!(
+            container_cache_root(&app_cache, home),
+            Some(app_cache.clone())
+        );
+        assert_eq!(
+            container_cache_root(&file.canonicalize().unwrap(), home),
+            Some(app_cache)
+        );
+        assert_eq!(
+            container_cache_root(&group_cache, home),
+            Some(group_cache.clone())
+        );
+        assert_eq!(
+            container_cache_root(&data_root.canonicalize().unwrap(), home),
+            None
+        );
+        assert_eq!(
+            container_cache_root(&container_root.canonicalize().unwrap(), home),
+            None
+        );
+    }
+
+    #[test]
+    fn regenerable_roots_exempt_nested_git() {
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path().join("Library/Caches");
+        let project = cache_root.join("DerivedData/App");
+        fs::create_dir_all(project.join("SourcePackages/checkouts/pkg/.git")).unwrap();
+        fs::write(
+            project.join("SourcePackages/checkouts/pkg/.git/HEAD"),
+            b"ref",
+        )
+        .unwrap();
+
+        let policy = SafetyPolicy::with_regenerable_roots(
+            vec![cache_root.clone()],
+            vec![],
+            vec![cache_root.clone()],
+        );
+        assert!(policy.is_regenerable_child(&project));
+        assert!(!policy.is_regenerable_child(&cache_root));
+        assert_eq!(
+            policy.validate_for_deletion(&project, false),
+            Ok(SafetyTier::Safe)
+        );
+    }
+
+    #[test]
+    fn resolve_user_folder_follows_only_icloud_desktop_documents() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("home");
+        let cloud = home.join(ICLOUD_DRIVE_RELATIVE);
+        fs::create_dir_all(cloud.join("Desktop")).unwrap();
+        fs::create_dir_all(cloud.join("Documents")).unwrap();
+        symlink(cloud.join("Desktop"), home.join("Desktop")).unwrap();
+        symlink(cloud.join("Documents"), home.join("Documents")).unwrap();
+
+        let desktop = resolve_user_folder(&home, "Desktop").unwrap();
+        assert_eq!(desktop, cloud.join("Desktop").canonicalize().unwrap());
+        let documents = resolve_user_folder(&home, "Documents").unwrap();
+        assert_eq!(documents, cloud.join("Documents").canonicalize().unwrap());
+
+        // 其他符号链接一律拒绝。
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, home.join("Downloads")).unwrap();
+        assert!(resolve_user_folder(&home, "Downloads").is_err());
+
+        // 白名单根允许 iCloud 标准链接，并在删除校验中生效。
+        let policy = SafetyPolicy::with_regenerable_roots_in_home(
+            vec![home.join("Desktop")],
+            vec![],
+            vec![],
+            Some(&home),
+        );
+        let file = cloud.join("Desktop/large.bin");
+        fs::write(&file, b"data").unwrap();
+        assert_eq!(
+            policy.validate_for_deletion(&file, false),
+            Ok(SafetyTier::Safe)
         );
     }
 }

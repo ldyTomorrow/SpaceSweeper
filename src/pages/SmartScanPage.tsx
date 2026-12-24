@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   CacheItem,
@@ -17,7 +17,16 @@ import { ScanResultList } from "../components/ScanResultList";
 import { DeleteConfirmDialog } from "../components/DeleteConfirmDialog";
 import type { DeleteConfirmOptions } from "../components/DeleteConfirmDialog";
 import { AttentionPanel } from "../components/AttentionPanel";
+import { DiskOverviewCard } from "../components/DiskOverviewCard";
+import { AuditLogPanel } from "../components/AuditLogPanel";
 import { FdaNotice } from "../components/FdaNotice";
+import { isStringArray, readStored, writeStored } from "../lib/persist";
+import {
+  categoryOptions,
+  filterCacheItems,
+  toggleId,
+  toggleMany,
+} from "../lib/selection";
 import {
   AlertIcon,
   CheckIcon,
@@ -44,7 +53,11 @@ const CACHE_GROUPS = [
   { id: "logs", label: "日志", hint: "~/Library/Logs" },
   { id: "developer", label: "开发者缓存", hint: "DerivedData / 模拟器" },
   { id: "packages", label: "包管理器缓存", hint: "npm / pip / Cargo / Gradle" },
+  { id: "temp", label: "临时文件", hint: "用户临时目录 $TMPDIR" },
 ];
+
+const GROUPS_STORAGE_KEY = "spacesweeper.smartScan.groups";
+const VALID_GROUP_IDS = new Set(CACHE_GROUPS.map((group) => group.id));
 
 export function SmartScanPage({
   fda,
@@ -53,7 +66,14 @@ export function SmartScanPage({
 }: SmartScanPageProps) {
   const [items, setItems] = useState<CacheItem[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [groups, setGroups] = useState<Set<string>>(new Set(["app"]));
+  const [groups, setGroups] = useState<Set<string>>(() => {
+    const stored = readStored<string[]>(
+      GROUPS_STORAGE_KEY,
+      ["app"],
+      isStringArray,
+    ).filter((id) => VALID_GROUP_IDS.has(id));
+    return new Set(stored.length > 0 ? stored : ["app"]);
+  });
   const [scanning, setScanning] = useState(false);
   const [hasScanned, setHasScanned] = useState(false);
   const [summary, setSummary] = useState<ScanSummary | null>(null);
@@ -63,38 +83,27 @@ export function SmartScanPage({
   const [report, setReport] = useState<DeleteReport | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [query, setQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [manualSelection, setManualSelection] = useState(false);
   const scanInFlight = useRef(false);
+  const scanIdRef = useRef<string | null>(null);
   const deleteInFlight = useRef(false);
+  // 用户手动调整选择后，流式扫描不再自动勾选新到的 safe 条目。
+  const autoSelectRef = useRef(true);
+
+  useEffect(() => {
+    writeStored(GROUPS_STORAGE_KEY, Array.from(groups));
+  }, [groups]);
 
   const toggleItem = useCallback((id: string) => {
-    setSelected((previous) => {
-      const next = new Set(previous);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
+    autoSelectRef.current = false;
+    setManualSelection(true);
+    setSelected((previous) => toggleId(previous, id));
   }, []);
 
-  const toggleAll = useCallback(() => {
-    setSelected((previous) => {
-      if (items.length > 0 && previous.size === items.length) return new Set();
-      return new Set(items.map((item) => item.id));
-    });
-  }, [items]);
-
   const toggleGroup = useCallback((id: string) => {
-    setGroups((previous) => {
-      const next = new Set(previous);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
+    setGroups((previous) => toggleId(previous, id));
   }, []);
 
   const closeConfirm = useCallback(() => setConfirmOpen(false), []);
@@ -107,6 +116,27 @@ export function SmartScanPage({
     () => [...items].sort((left, right) => right.size - left.size),
     [items],
   );
+  const categories = useMemo(() => categoryOptions(items), [items]);
+  const activeCategory =
+    categoryFilter === "all" || categories.includes(categoryFilter)
+      ? categoryFilter
+      : "all";
+  const visibleItems = useMemo(
+    () => filterCacheItems(sortedItems, query, activeCategory),
+    [activeCategory, query, sortedItems],
+  );
+
+  const toggleAll = useCallback(() => {
+    autoSelectRef.current = false;
+    setManualSelection(true);
+    setSelected((previous) =>
+      toggleMany(
+        previous,
+        visibleItems.map((item) => item.id),
+      ),
+    );
+  }, [visibleItems]);
+
   const selectedBytes = useMemo(
     () => selectedItems.reduce((total, item) => total + item.size, 0),
     [selectedItems],
@@ -119,6 +149,8 @@ export function SmartScanPage({
       return;
     }
     scanInFlight.current = true;
+    const scanId = `cache-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    scanIdRef.current = scanId;
 
     setScanning(true);
     setHasScanned(false);
@@ -128,6 +160,10 @@ export function SmartScanPage({
     setProgress(null);
     setReport(null);
     setError(null);
+    setQuery("");
+    setCategoryFilter("all");
+    setManualSelection(false);
+    autoSelectRef.current = true;
 
     const channel = new Channel<ScanEvent>();
     channel.onmessage = (event) => {
@@ -147,8 +183,8 @@ export function SmartScanPage({
               ? previous
               : [...previous, event.item],
           );
-          // safe 档默认勾选；用户仍可逐项取消。ask 档必须由用户显式勾选。
-          if (event.item.safetyTier === "safe") {
+          // safe 档默认勾选；用户手动调整过选择后不再自动勾选，ask 档必须由用户显式勾选。
+          if (event.item.safetyTier === "safe" && autoSelectRef.current) {
             setSelected((previous) => {
               if (previous.has(event.item.id)) return previous;
               const next = new Set(previous);
@@ -178,6 +214,7 @@ export function SmartScanPage({
 
     try {
       const result = await invoke<ScanSummary>("scan_library_caches", {
+        scanId,
         groups: Array.from(groups),
         onEvent: channel,
       });
@@ -186,9 +223,20 @@ export function SmartScanPage({
     } catch (scanError) {
       setError(toErrorMessage(scanError));
     } finally {
+      scanIdRef.current = null;
       scanInFlight.current = false;
       setScanning(false);
       setHasScanned(true);
+    }
+  };
+
+  const cancelScan = async () => {
+    const scanId = scanIdRef.current;
+    if (!scanId) return;
+    try {
+      await invoke<boolean>("cancel_scan", { scanId });
+    } catch (cancelError) {
+      setError(toErrorMessage(cancelError));
     }
   };
 
@@ -288,6 +336,9 @@ export function SmartScanPage({
           </p>
         </div>
       </section>
+
+      <DiskOverviewCard />
+      <AuditLogPanel />
 
       {fda === false && (
         <FdaNotice onRecheck={onRecheck} onOpenSettings={onOpenSettings} />
@@ -435,9 +486,11 @@ export function SmartScanPage({
               {scanning
                 ? "结果正在实时出现，可以先浏览已发现的条目。"
                 : summary
-                  ? `扫描完成 · 跳过 ${formatCount(
-                      summary.skippedEntries + summary.deniedEntries,
-                    )} 个无权限或符号链接条目`
+                  ? summary.cancelled
+                    ? "扫描已取消 · 仅显示已读取的部分条目"
+                    : `扫描完成 · 跳过 ${formatCount(
+                        summary.skippedEntries + summary.deniedEntries,
+                      )} 个无权限或符号链接条目`
                   : "safe 档默认勾选；ask 档不会出现在本页。"}
             </p>
           </div>
@@ -468,16 +521,89 @@ export function SmartScanPage({
                   )}`
                 : "准备中"}
             </span>
+            <button
+              type="button"
+              className="btn ghost small"
+              onClick={() => void cancelScan()}
+            >
+              停止扫描
+            </button>
           </div>
         )}
 
         {items.length > 0 && (
-          <ScanResultList
-            items={sortedItems}
-            selected={selected}
-            onToggle={toggleItem}
-            onToggleAll={toggleAll}
-          />
+          <>
+            <div className="list-filters">
+              <input
+                type="search"
+                className="filter-input"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="搜索名称、路径或分类…"
+                aria-label="搜索扫描结果"
+              />
+              <div className="filter-chips" role="group" aria-label="按分类筛选">
+                <button
+                  type="button"
+                  className={`filter-chip${
+                    activeCategory === "all" ? " is-active" : ""
+                  }`}
+                  onClick={() => setCategoryFilter("all")}
+                  aria-pressed={activeCategory === "all"}
+                >
+                  全部
+                </button>
+                {categories.map((category) => (
+                  <button
+                    key={category}
+                    type="button"
+                    className={`filter-chip${
+                      activeCategory === category ? " is-active" : ""
+                    }`}
+                    onClick={() => setCategoryFilter(category)}
+                    aria-pressed={activeCategory === category}
+                  >
+                    {category}
+                  </button>
+                ))}
+              </div>
+              <span className="filter-count">
+                显示 {formatCount(visibleItems.length)} /{" "}
+                {formatCount(items.length)} 项
+              </span>
+              {(query.trim() !== "" || activeCategory !== "all") && (
+                <button
+                  type="button"
+                  className="btn ghost small"
+                  onClick={() => {
+                    setQuery("");
+                    setCategoryFilter("all");
+                  }}
+                >
+                  清除筛选
+                </button>
+              )}
+            </div>
+
+            {visibleItems.length > 0 ? (
+              <ScanResultList
+                items={visibleItems}
+                selected={selected}
+                onToggle={toggleItem}
+                onToggleAll={toggleAll}
+                toolbarHint={
+                  manualSelection
+                    ? "你已手动调整选择，新结果不会自动勾选"
+                    : "safe 档默认勾选"
+                }
+              />
+            ) : (
+              <div className="empty-state is-compact">
+                <h3>没有匹配当前筛选的条目</h3>
+                <p>换一个关键词或选择「全部」分类。</p>
+              </div>
+            )}
+          </>
         )}
 
         {items.length === 0 && (

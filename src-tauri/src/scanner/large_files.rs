@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::ipc::Channel;
 use walkdir::WalkDir;
 
-use super::rules::{human_size, is_installer, should_descend};
+use super::rules::{human_size, is_installer, resolve_scan_roots, should_descend, SkippedRoot};
 
 const MB: u64 = 1024 * 1024;
 
@@ -71,6 +71,7 @@ pub struct LargeFileItem {
 #[serde(rename_all = "camelCase")]
 pub struct LargeScanSummary {
     pub roots: Vec<String>,
+    pub skipped_roots: Vec<SkippedRoot>,
     pub files_scanned: u64,
     pub bytes_scanned: u64,
     pub skipped_entries: u64,
@@ -128,7 +129,7 @@ pub fn scan_large_files(
     options: &LargeScanOptions,
 ) -> Result<LargeScanSummary, String> {
     let started = Instant::now();
-    let roots = resolve_roots(options.roots.as_deref())?;
+    let (roots, skipped_roots) = resolve_roots(options.roots.as_deref())?;
     let min_size = options.min_size_bytes.unwrap_or(DEFAULT_MIN_SIZE).max(1);
     let old_days = options.old_days.unwrap_or(DEFAULT_OLD_DAYS).max(1);
     let installer_days = options
@@ -186,6 +187,7 @@ pub fn scan_large_files(
     let (big, old, installers) = merge_top(results, top_n);
     let summary = LargeScanSummary {
         roots: root_strings,
+        skipped_roots,
         files_scanned: counters.files_scanned.load(Ordering::Relaxed),
         bytes_scanned: counters.bytes_scanned.load(Ordering::Relaxed),
         skipped_entries: counters.skipped_entries.load(Ordering::Relaxed),
@@ -234,7 +236,7 @@ fn scan_root(
         }
 
         visited += 1;
-        if visited % CANCEL_CHECK_EVERY == 0 && cancel.load(Ordering::Relaxed) {
+        if visited.is_multiple_of(CANCEL_CHECK_EVERY) && cancel.load(Ordering::Relaxed) {
             break;
         }
 
@@ -403,43 +405,9 @@ fn item_score(item: &LargeFileItem) -> u128 {
     item.size as u128 * item.age_days.max(1) as u128
 }
 
-fn resolve_roots(requested: Option<&[String]>) -> Result<Vec<PathBuf>, String> {
+fn resolve_roots(requested: Option<&[String]>) -> Result<(Vec<PathBuf>, Vec<SkippedRoot>), String> {
     let home = dirs::home_dir().ok_or_else(|| "无法定位当前用户主目录".to_string())?;
-    let names: Vec<String> = match requested {
-        Some(names) if !names.is_empty() => names.to_vec(),
-        Some(_) => return Err("请至少选择一个扫描目录".to_string()),
-        None => ROOT_NAMES.iter().map(|name| name.to_string()).collect(),
-    };
-
-    for name in &names {
-        if !ROOT_NAMES.contains(&name.as_str()) {
-            return Err(format!("P0 只支持默认用户目录，收到未知目录：{name}"));
-        }
-    }
-
-    let mut roots = Vec::new();
-    for name in names {
-        let path = home.join(&name);
-        let Ok(metadata) = path.symlink_metadata() else {
-            continue;
-        };
-        // 不跟随目录级符号链接；带符号链接的下载/影片目录会被跳过。
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            continue;
-        }
-        let Ok(canonical) = path.canonicalize() else {
-            continue;
-        };
-        if !roots.contains(&canonical) {
-            roots.push(canonical);
-        }
-    }
-
-    if roots.is_empty() {
-        Err("所选目录不存在或不可读取".to_string())
-    } else {
-        Ok(roots)
-    }
+    resolve_scan_roots(&home, requested, &ROOT_NAMES, true)
 }
 
 #[cfg(test)]

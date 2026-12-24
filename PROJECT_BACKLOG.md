@@ -6,8 +6,8 @@
 ## 验收基线
 
 - 分支：`dev`
-- 版本：`0.2.0`
-- 必须通过：`cd src-tauri && cargo test`、`cargo fmt --check`、`npm run build`
+- 版本：`0.3.0`（本地构建；公开下载安装包仍为 `0.2.0`）
+- 必须通过：`cd src-tauri && cargo test`、`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`npm test`、`npm run build`
 - 交付物：macOS `.app` 与 DMG（ad-hoc 签名；Developer ID 公证需外部证书，单独标记为阻塞项）
 - 安全不变量保持：
   1. 所有删除路径必须经过 Rust 侧 `SafetyPolicy` 二次校验；
@@ -131,3 +131,42 @@
    - 自定义目录/外接卷授权与重启失效；
    - 重复文件每组保留一份；
    - 卸载器系统应用不可删、残留分类正确。
+
+## 设计审查修复（2026-12-24，基于审查报告 v1）
+
+### N9 P0 安全与正确性
+
+- [x] Git 工作树检查改用 canonical 路径，并限定向上边界为命中的白名单根；
+- [x] 可再生缓存根（DerivedData、CoreSimulator/Caches、包管理器缓存、沙盒容器 Caches）豁免 `.git` 检查；
+- [x] iCloud 桌面/文稿受控符号链接识别与授权；扫描摘要返回 `skippedRoots` 并在 UI 展示；
+- [x] 卸载器拒绝运行中应用；仅在 `report.removed` 包含应用路径时从前端列表移除；
+- [x] ask 档删除改为后端一次性票据（路径绑定、5 分钟 TTL、单次使用）；
+- 验收：`cargo test`（新增 P0 回归用例）。
+
+### N10 P1 产品闭环与体验
+
+- [x] 首页磁盘总览（卷容量/可用/已用/废纸篓占用与项数）+ 确认后清空废纸篓（一次性票据、跳过符号链接）；
+- [x] 清理记录查看（最近 50 条本地审计记录）；
+- [x] 覆盖扩展：Containers / Group Containers `Caches`、Xcode Archives、HTTPStorages/WebKit、`$TMPDIR`、pip 双路径去重；
+- [x] 扫描治理：缓存/需确认扫描接入 `ScanManager` 并支持取消；全局“正在扫描”提示与停止；空间分析并行化与 `path_size` 取消；`choose_directory` 改 async；
+- [x] 智能扫描：搜索与分类筛选、分组设置持久化、手动调整勾选后流式结果不再自动勾选；
+- [x] 大文件/重复文件：自定义目录（会话级授权）、Top N 可选、设置持久化、`skippedRoots` 提示；
+- [x] 重复文件：可切换保留项；`wasted_bytes` 只统计当前展示可勾选副本；跳过 iCloud dataless 占位文件；
+- [x] 空间分析：可再生缓存目录可整删（仅白名单内）、当前目录搜索、树图缩放；
+- [x] `ScanResultList` 全选/半选基于可见项计算；
+- [x] 前端单测（Vitest 30 项）。
+- [x] 卸载器显示中文应用名（`zh-Hans`/`zh_CN` 本地化资源、`InfoPlist.loctable`、中文 `.app` 文件名回退，英文名作为次要信息）。
+- [x] 卸载器显示真实应用图标（读取包内 `.icns`，`sips` 转 64px PNG data URL，内存缓存，读不到时回退通用图标）。
+- [x] 卸载器按大小/名称/修改时间排序，按全部/可卸载/系统筛选，排序与筛选设置持久化。
+- [x] 卸载器「仅清理残留」模式（`removeApp=false`，保留应用包）与卸载后剩余残留提示。
+- 验收：`cargo test`（83 项）、`npm test`（30 项）、`npm run build`。
+
+### N11 P2 工程与交付
+
+- [x] GitHub Actions CI：前端测试/构建 + Rust fmt/clippy/test；
+- [x] 审计日志 1 MB 轮转与首页查看入口；
+- [x] 启用严格 CSP（`tauri.conf.json`），capabilities 保持仅 `core:default`；
+- [x] `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 清零告警；
+- [ ] **阻塞**：Developer ID 签名 + `notarytool` 公证 —— 本机 `security find-identity -v -p codesigning` 无有效证书，且无 Apple 公证凭据；
+- [ ] **阻塞**：`universal-apple-darwin` 通用构建 —— 本机 Homebrew Rust 未安装 `x86_64-apple-darwin` 标准库 target；
+- [ ] 重新打包并更新 `downloads/` 安装包与 README 校验值（需先解决签名/通用构建或明确仅发布 arm64 修复包）。

@@ -2,6 +2,8 @@
 
 感谢你愿意参与 SpaceSweeper。这个项目处理的是用户真实文件，**安全优先于功能数量**。
 
+> 适用版本：v0.3.0（更新于 2026-12-24）
+
 ## 开始之前
 
 请先阅读 [README.md](README.md) 中的「安全设计」和 [SECURITY.md](SECURITY.md)。任何绕过 `src-tauri/src/safety.rs` 的删除路径都不会被接受。

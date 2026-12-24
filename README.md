@@ -13,6 +13,8 @@
 > 先看清，再决定。  
 > 一个独立的 macOS 文件发现与安全回收工具。
 
+> **最近更新：2026-12-24 · 当前版本：v0.3.0（本地构建）**
+
 SpaceSweeper 是一个独立开发的原创 macOS 桌面工具，基于 **Tauri 2 + Rust + React/TypeScript**，核心目标：
 
 1. 找到用户可能不再需要的文件；
@@ -229,6 +231,14 @@ src-tauri/target/release/bundle/dmg/SpaceSweeper_0.3.0_aarch64.dmg
 - 会话级授权目录在重启应用后失效；
 - 当前构建为 ad-hoc 签名，未做 Developer ID 公证；分发给其他用户前需要正式签名和公证。
 
+### 版本记录
+
+| 版本 | 日期 | 主要更新 |
+| --- | --- | --- |
+| **v0.3.0** | 2026-12-24 | 安全审查修复（删除边界、确认票据、Git 守卫、审计轮转、CSP）；磁盘总览与清空废纸篓、清理记录；扫描治理与覆盖扩展；卸载器支持中文名、真实图标、排序筛选与仅清理残留 |
+| v0.2.0 | 2026-11-13 | P0 闭环与 P1/P2/P3 功能，发布 DMG / PKG 安装包 |
+| v0.1.0 | 2026-11-12 | 首个可用版本 |
+
 ### Roadmap
 
 - **发布**：Developer ID 签名、`notarytool` 公证、通用二进制（`x86_64-apple-darwin`）构建，并重新生成安装包与校验值；
@@ -262,8 +272,8 @@ SpaceSweeper is a macOS disk space discovery and safe reclamation tool built wit
 - Git worktrees, symlinks, system paths and the scan roots themselves are rejected by the backend.
 - No malware scanning, performance tuning, startup-item management, telemetry or background scanning.
 
-The current release supports a disk overview with in-app Trash emptying, grouped cache/log/developer/package-manager/temp scanning with search and category filters, large/old file discovery with session-scoped custom roots, a zoomable and searchable space treemap where regenerable cache directories can be removed, three-stage duplicate detection with a switchable retained copy, and an uninstaller with Bundle ID residual matching and running-app protection. Permanent deletion is opt-in and requires typed confirmation. A local audit log (with 1 MB rotation) can be viewed from the home page.
+**Latest update: 2026-12-24 · v0.3.0 (local build).** The current build includes a disk overview with in-app Trash emptying, grouped cache/log/developer/package-manager/temp scanning with search and category filters, large/old file discovery with session-scoped custom roots, a zoomable and searchable space treemap where regenerable cache directories can be removed, three-stage duplicate detection with a switchable retained copy, and an uninstaller with Chinese app names, real app icons, sorting/filtering, residual-only cleanup, Bundle ID residual matching and running-app protection. Permanent deletion is opt-in and requires typed confirmation. A local audit log (with 1 MB rotation) can be viewed from the home page.
 
-Prebuilt Apple Silicon installers are available in the download section above and in [`downloads/`](downloads/). They are ad-hoc signed and not notarized, and were built before the latest safety and UX fixes.
+Prebuilt Apple Silicon installers in the download section above and in [`downloads/`](downloads/) are still **v0.2.0** (ad-hoc signed, not notarized, built before the latest safety and UX fixes) and have not yet been repackaged for v0.3.0.
 
 Licensed under the [Apache License 2.0](LICENSE).
